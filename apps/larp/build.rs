@@ -104,10 +104,21 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Result<(), String> {
+fn compile(
+    dxc: &Path,
+    from: &Path,
+    to: &Path,
+    profile: &str,
+    opt: &str,
+    define: Option<&str>,
+) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"])
+    let mut cmd = Command::new(dxc);
+    cmd.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"]);
+    if let Some(def) = define {
+        cmd.args(["-D", def]);
+    }
+    let run = cmd
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -147,13 +158,24 @@ fn stage_replacements(out: &Path, built: &[PathBuf]) {
         if sidecar.is_file() {
             stage(&dir.join("nvidia-od"), &[sidecar]);
         }
+        let gtx_sidecars: Vec<PathBuf> = [
+            "2dc364df5d3278b8.compute.dxil",
+            "940c2635dc1312f4.compute.dxil",
+        ]
+        .into_iter()
+        .map(|name| out.join("gtx-miss").join(name))
+        .filter(|path| path.is_file())
+        .collect();
+        if !gtx_sidecars.is_empty() {
+            stage(&dir.join("gtx-miss"), &gtx_sidecars);
+        }
     }
 }
 
 // The output directory is locked across builds. Within a build every job
 // owns a distinct destination (and staging file). Limit parallel DXC memory
 // use even on large machines, and keep cargo -j1 serial.
-fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<String>) {
+fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str, Option<&str>)>, failed: &mut Vec<String>) {
     if jobs.is_empty() {
         return;
     }
@@ -167,7 +189,9 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<Str
     let queue = std::sync::Mutex::new(jobs.into_iter());
     let worker = || {
         std::iter::from_fn(|| queue.lock().unwrap().next())
-            .filter_map(|(from, to, profile, opt)| compile(&compiler, from, &to, profile, opt).err())
+            .filter_map(|(from, to, profile, opt, define)| {
+                compile(&compiler, from, &to, profile, opt, define).err()
+            })
             .collect::<Vec<_>>()
     };
     std::thread::scope(|scope| {
@@ -233,7 +257,7 @@ fn replacements() {
         }
         let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
         if !fresh(&to) {
-            jobs.push((path.as_path(), to, profile, "-O3"));
+            jobs.push((path.as_path(), to, profile, "-O3", None));
         }
         if name == "191ecaed66eea3b1.compute" {
             let dir = out.join("nvidia-od");
@@ -241,7 +265,16 @@ fn replacements() {
             println!("cargo:rerun-if-changed={}", dir.display());
             let od = dir.join(format!("{name}.dxil"));
             if !fresh(&od) {
-                jobs.push((path.as_path(), od, profile, "-Od"));
+                jobs.push((path.as_path(), od, profile, "-Od", None));
+            }
+        }
+        if matches!(name, "2dc364df5d3278b8.compute" | "940c2635dc1312f4.compute") {
+            let dir = out.join("gtx-miss");
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            println!("cargo:rerun-if-changed={}", dir.display());
+            let gtx = dir.join(format!("{name}.dxil"));
+            if !fresh(&gtx) {
+                jobs.push((path.as_path(), gtx, profile, "-O3", Some("LARP_GTX_MISS=1")));
             }
         }
     }

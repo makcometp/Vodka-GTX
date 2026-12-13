@@ -677,7 +677,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
 
         float3 transIrr = (transWSum > 0.0f) ? (transAcc / transWSum) : transFb;
+#ifdef LARP_GTX_MISS
+        // Under LARP_RT=gtx-miss, missed screen-probe rays fill transProbeBuf with
+        // unoccluded outdoor sky/sun radiance, turning indoor translucent/SSS objects
+        // (plastic bags, frosted glass shelves) into blinding white bloom sources.
+        float3 transContrib = min((transIrr * transTint) * expCur.x, max(diffIrr * 0.20f, 0.0f));
+        diffIrr += transContrib;
+#else
         diffIrr = mad(transIrr * transTint, expCur.x, diffIrr);
+#endif
     }
 
     // 10. Distant ambient tint and sky fallback.
@@ -839,6 +847,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float3 s1rgb = probeAtlasTex.SampleLevel(s0, uv1, mip1).xyz;
 
             float3 specRGB = lerp(s0rgb, s1rgb, mipFrac);
+#ifdef LARP_GTX_MISS
+            // Cap missed-ray outdoor sky/sun radiance in probeAtlasTex to a subtle
+            // fraction of local diffuse GI (same un-exposed radiance space as diffFinal).
+            specRGB = min(specRGB, max(diffFinal, 0.0f) * 0.15f);
+#endif
             if (sp == 0u)
             {
                 float x   = min(10.0f, 0.0199999996f * linearZ);

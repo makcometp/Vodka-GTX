@@ -310,7 +310,6 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DLSS_INT8",
     "LARP_DLSS_INT8_DIR",
     "LARP_OWNED",
-    "LARP_RT",
     "LARP_SUBRENDER_WORKERS",
     "LARP_LAZY_PIPELINES",
     "LARP_PERF_OVERLAY",
@@ -529,8 +528,13 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_OWNED", owned.join(","));
     }
 
+    // Respect a user-supplied LARP_RT override (e.g. `soft-bvh` or `gtx-miss`
+    // from GTX launcher scripts); otherwise default to `hardware`, which
+    // automatically activates stable `gtx-miss` on non-DXR GTX GPUs.
+    if std::env::var_os("LARP_RT").is_none() {
+        child.env("LARP_RT", "hardware");
+    }
     child
-        .env("LARP_RT", "hardware")
         .env(
             "LARP_SUBRENDER_WORKERS",
             launch.subrender_workers.to_string(),
@@ -2125,7 +2129,7 @@ mod tests {
     }
 
     /// These overrides pass through unless the user explicitly selects a mode.
-    const OPTIONAL_OVERRIDES: &[&str] = &["LARP_D3D12_DRED", "LARP_DUALSENSE", "LARP_DS_SDL"];
+    const OPTIONAL_OVERRIDES: &[&str] = &["LARP_RT", "LARP_D3D12_DRED", "LARP_DUALSENSE", "LARP_DS_SDL"];
 
     /// Every `"LARP_*"` key literal in `prepare_command`'s source, so a key added there later
     /// without adding it to [`MANAGED_LARP_ENV_KEYS`] fails this test.

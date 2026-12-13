@@ -335,14 +335,17 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
     use larp_hle::bvh;
     const DLL: &str = "xboxbvhbuilder";
     const PREBUILD: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@";
+    const BUILD: &str = "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@";
+    const REHYDRATE: &str = "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@";
+    const COPY: &str = "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@";
     let imports = [
         (PREBUILD, bvh::prebuild as *const () as usize),
-        ("?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::build as *const () as usize),
-        ("?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::rehydrate as *const () as usize),
-        ("?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@", bvh::copy as *const () as usize),
+        (BUILD, bvh::build as *const () as usize),
+        (REHYDRATE, bvh::rehydrate as *const () as usize),
+        (COPY, bvh::copy as *const () as usize),
     ];
-    // All four first: one missing, or bound to nothing (the prebuild's is called without host
-    // ray tracing), leaves every slot as it was.
+    // All four first: one missing, or bound to nothing (the original DLL functions are called
+    // without host ray tracing or in `LARP_RT=soft-bvh`), leaves every slot as it was.
     let bound = |symbol: &str| image.bound_import(DLL, symbol).is_some_and(|(_, at)| at != 0);
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| !bound(symbol)) {
         tracing::warn!("hook: none for the ray-tracing structure builder: no bound import {missing}");
@@ -353,14 +356,21 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
         return Ok(());
     }
     let mut console_prebuild = 0;
+    let mut console_build = 0;
+    let mut console_rehydrate = 0;
+    let mut console_copy = 0;
     for (symbol, entry) in imports {
-        let original = image.hook_import(DLL, symbol, entry)?;
-        if symbol == PREBUILD {
-            console_prebuild = original.unwrap_or(0);
+        let original = image.hook_import(DLL, symbol, entry)?.unwrap_or(0);
+        match symbol {
+            PREBUILD => console_prebuild = original,
+            BUILD => console_build = original,
+            REHYDRATE => console_rehydrate = original,
+            COPY => console_copy = original,
+            _ => {}
         }
         tracing::debug!("hook: {symbol} (host ray tracing)");
     }
-    bvh::now_hooked(console_prebuild);
+    bvh::now_hooked(console_prebuild, console_build, console_rehydrate, console_copy);
     Ok(())
 }
 

@@ -703,6 +703,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float3 s1rgb = probeAtlasTex.SampleLevel(s0, uv1, mip1).xyz;
 
             float3 specRGB = lerp(s0rgb, s1rgb, mipFrac);
+#ifdef LARP_GTX_MISS
+            // Under LARP_RT=gtx-miss, ScreenProbes_TraceRays misses every ray and
+            // fills probeAtlasTex with unoccluded outdoor sky/sun HDR radiance.
+            // Cap specular GI against local diffuse GI (same un-exposed radiance
+            // space as diffFinal) so glossy metal, plastic, wet floors and skin
+            // inside buildings never explode into blinding white bloom.
+            specRGB = min(specRGB, max(diffFinal, 0.0f) * 0.15f);
+#endif
             if (sp == 0u)
             {
                 float x     = min(10.0f, 0.0199999996f * linearZ);

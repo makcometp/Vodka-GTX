@@ -273,7 +273,15 @@ pub(crate) fn effective_mode() -> RtMode {
         RtMode::SoftBvh => RtMode::SoftBvh,
         RtMode::EmptyTlas if hw_available() => RtMode::EmptyTlas,
         RtMode::Hardware if hw_available() => RtMode::Hardware,
-        _ => RtMode::GtxMiss,
+        _ => {
+            static LOGGED: OnceLock<()> = OnceLock::new();
+            LOGGED.get_or_init(|| {
+                tracing::info!(
+                    "host ray tracing: GPU lacks DXR tier 1.1; activating stable gtx-miss                      fallback (indoor glare/bloom mitigation active; LARP_RT=soft-bvh is                      opt-in experimental only)"
+                );
+            });
+            RtMode::GtxMiss
+        }
     };
     sync_shader_fallback_for(mode);
     mode
@@ -293,6 +301,118 @@ pub(crate) fn sync_shader_fallback() {
 
 pub(crate) fn soft_bvh() -> bool {
     effective_mode() == RtMode::SoftBvh
+}
+
+/// Option B indoor reflection mitigation mode for `LARP_RT=gtx-miss`,
+/// controlled by `LARP_GTX_REFLECTION_MODE`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum GtxReflectionMode {
+    /// Skip deferred sky-probe fallback passes so missed RT reflection rays
+    /// inside buildings do not reflect the outdoor daylight sky dome.
+    NoSkyFallback,
+    /// Skip deferred sky-probe fallback passes and RT reflection V-buffer
+    /// trace/resolve passes, leaving Screen-Space Reflections (SSR) only.
+    SsrOnly,
+    /// Skip all reflection passes (prepass, RT V-buffer, sky fallback,
+    /// temporal resolve and spatial filter) if residual glare/ghosting remains.
+    Off,
+    /// Do not skip any reflection passes (original gtx-miss behavior).
+    Raw,
+}
+
+/// Deferred sky-probe fallback shaders that fill missed RT reflection rays
+/// with the outdoor sky dome / reflection probes.
+const GTX_SKY_FALLBACK_SHADERS: &[&str] = &[
+    "294e7cdd91ebd1f1", // CS_DeferredFallback_Voxels
+    "40bc5fd052acfdf4", // CS_DeferredFallback_Fallback
+    "b7953a05b189dfc1", // CS_DeferredFallbacksAlpha_SkyProbe
+    "f8f712930c606707", // CS_DeferredFallback_BVH
+];
+
+/// RT reflection V-buffer ray-tracing and voxel-resolve shaders that always
+/// miss under `LARP_RT=gtx-miss`.
+const GTX_RT_REFLECTION_SHADERS: &[&str] = &[
+    "08e50a381bf0a55d", // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
+    "0fa0a1fcb90a8d21", // RaytraceVBuffer_ShaderBinning
+    "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar
+    "36f04a4ed0ad1d9b", // GatherAlphaVBuffer_WithFar
+    "381ef16494cc782d", // RaytraceVBuffer_ShaderBinning_WithFar
+    "3d121c93c7f9a057", // GatherAlphaVBuffer
+    "41d9434155880e8a", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
+    "47c46db387f30d7e", // DeferredGather_Shared_Wave32
+    "645f920002a6a43f", // DeferredGather_Mixed_Wave32
+    "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+    "8e5d070d8d4793ea", // RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar
+    "a893b565f10994b2", // CS_ResolveVBuffer_Voxels
+    "aeb93e0888250bd3", // Primary_GatherVBuffer
+    "be1e7049f0bd75d0", // DeferredGather_Shared
+    "be59cd593738e557", // PPR_Raytrace
+    "c44697c4f620d86e", // DeferredGather_Mixed
+];
+
+/// Reflection prepass, temporal resolve and spatial filter shaders (only
+/// skipped in `LARP_GTX_REFLECTION_MODE=off`).
+const GTX_REFLECTION_RESOLVE_SHADERS: &[&str] = &[
+    "34992f2b65a789a5", // TemporalResolve1_Alpha
+    "63381c3250b287fa", // SpatialFilter_Std
+    "7168dd781ca7efb9", // CS_RayPrePass_Opaque_SSR
+    "71883e40620a567a", // CS_TemporalResolve2_Opaque_FrameStatistics
+    "d2b169b82f67ec5b", // CS_RayPrePass_Alpha
+    "ff6fdf23ce0b9048", // SpatialFilter
+];
+
+pub(crate) fn gtx_reflection_mode() -> GtxReflectionMode {
+    static MODE: OnceLock<GtxReflectionMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var("LARP_GTX_REFLECTION_MODE").unwrap_or_default();
+        let mode = match value.trim().to_ascii_lowercase().as_str() {
+            "" | "ssr-only" | "ssr" => GtxReflectionMode::SsrOnly,
+            "no-sky-fallback" | "no-sky" | "sky" => GtxReflectionMode::NoSkyFallback,
+            "off" | "none" | "0" => GtxReflectionMode::Off,
+            "raw" | "keep" | "1" => GtxReflectionMode::Raw,
+            other => {
+                tracing::warn!(
+                    value = other,
+                    "host ray tracing: invalid LARP_GTX_REFLECTION_MODE, using ssr-only"
+                );
+                GtxReflectionMode::SsrOnly
+            }
+        };
+        tracing::info!(?mode, "host ray tracing: GTX indoor reflection mitigation mode");
+        mode
+    })
+}
+
+fn gtx_skips_shader_for(mode: GtxReflectionMode, hash: &str) -> bool {
+    match mode {
+        GtxReflectionMode::Raw => false,
+        GtxReflectionMode::NoSkyFallback => GTX_SKY_FALLBACK_SHADERS.contains(&hash),
+        GtxReflectionMode::SsrOnly => {
+            GTX_SKY_FALLBACK_SHADERS.contains(&hash) || GTX_RT_REFLECTION_SHADERS.contains(&hash)
+        }
+        GtxReflectionMode::Off => {
+            GTX_SKY_FALLBACK_SHADERS.contains(&hash)
+                || GTX_RT_REFLECTION_SHADERS.contains(&hash)
+                || GTX_REFLECTION_RESOLVE_SHADERS.contains(&hash)
+        }
+    }
+}
+
+/// Returns true if this shader pass should be skipped under `LARP_RT=gtx-miss`
+/// to prevent missed RT reflection rays from reflecting the outdoor sky indoors.
+pub(crate) fn gtx_skips_shader(hash: &str) -> bool {
+    if effective_mode() != RtMode::GtxMiss {
+        return false;
+    }
+    gtx_skips_shader_for(gtx_reflection_mode(), hash)
+}
+
+/// Returns true when `LARP_RT=gtx-miss` should use the GTX-clamped GI probe
+/// sampling sidecar shaders (`2dc364df5d3278b8` and `940c2635dc1312f4`) so
+/// unoccluded outdoor sky/sun radiance in missed screen probes cannot blow out
+/// indoor glossy, metallic and translucent surfaces into white bloom.
+pub(crate) fn gtx_clamp_gi_probes() -> bool {
+    effective_mode() == RtMode::GtxMiss && gtx_reflection_mode() != GtxReflectionMode::Raw
 }
 
 fn off() -> bool {
@@ -1811,7 +1931,7 @@ fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID
 /// title memory, in which every build is then refused as in no block of ours (counted, said
 /// once), and whose free is the title's.
 pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
-    if ready().is_none() {
+    if soft_bvh() || ready().is_none() {
         return title(size);
     }
     let Some((resource, sparse)) = structure_buffer(size, "ray tracing structure memory", true) else {
@@ -1857,7 +1977,7 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
 ///
 /// Without host ray tracing nothing here was made, and the title's function runs.
 pub(crate) fn freed(at: u64) -> bool {
-    if at == 0 || made().is_none() {
+    if at == 0 || soft_bvh() || made().is_none() {
         return true;
     }
     // The title's arena first: its entries take a lock of the title's.
@@ -2067,6 +2187,9 @@ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// one. What the slot keeps; `None` before [`Ready`] is made (the slot is made null, and made
 /// again at the first bind of a program that reads it).
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    if soft_bvh() {
+        return None;
+    }
     let mut s = heap_slots();
     let s = s.get_or_insert_with(Slots::default);
     let shown = s.built.get(&title).cloned().or_else(|| {
@@ -2315,6 +2438,9 @@ pub(crate) fn walks_bound(hash: &str) {
 /// this program was said (2026-12-12). Its effect is lost either way: what it would have
 /// traced is not there.
 pub(crate) fn walks_unbuilt(hash: &str) -> bool {
+    if soft_bvh() {
+        return true;
+    }
     let run = !drop_unbuilt();
     if !run {
         dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
@@ -3216,6 +3342,10 @@ fn host_inputs(
 /// description (the console's, of a dehydrated structure) is null at every call the title
 /// makes; one that is not is said once, counted and not read.
 pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
+    if effective_mode() == RtMode::SoftBvh {
+        C[C_PREBUILD_CONSOLE].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
     if effective_mode() == RtMode::GtxMiss {
         return Some(if inputs == 0 { [0; 3] } else { [OFF_SIZE; 3] });
     }

@@ -3825,6 +3825,7 @@ impl State {
         list: &HostList,
         compute: bool,
         writes: bool,
+        user_data: &[larp_shader::emit::UserData],
     ) -> Option<crate::memory::Ready> {
         let heap = match self.heaps[0] {
             0 => None,
@@ -3839,6 +3840,20 @@ impl State {
                 Root::View(address, _) => addresses.push(*address),
                 Root::Constants(values) => constants.extend_from_slice(values),
                 _ => {}
+            }
+        }
+        if crate::rt::soft_bvh() {
+            let roots = self.roots_ref(compute);
+            for u in user_data {
+                if u.root == RootType::Other(larp_shader::emit::USER_VIEW_ADDRESS) {
+                    if let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) {
+                        if let Some(view) = crate::descriptor::view(table + u64::from(u.dword) * 4) {
+                            if let Some(addr) = crate::bvh::structure_view(&view) {
+                                addresses.push(addr);
+                            }
+                        }
+                    }
+                }
             }
         }
         let ready = crate::memory::ready(list, heap, &addresses, &constants, writes);
@@ -4245,7 +4260,7 @@ impl State {
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
                 let writes = writes && t.stores_by_address;
-                let Some(ready) = self.memory_ready(list, compute, writes) else {
+                let Some(ready) = self.memory_ready(list, compute, writes, &t.host.user_data) else {
                     self.scratch.made = made;
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;

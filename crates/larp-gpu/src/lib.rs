@@ -217,9 +217,24 @@ pub use watch::{
 };
 
 /// Returns true when the host GPU lacks DXR Tier 1.1 and the GTX miss fallback
-/// is active, so RT shadows and reflections default to raster paths.
+/// is active, so GTX reflection settings (`reflection_quality=low`, SSR water) apply.
 pub fn use_raster_shadows_and_reflections() -> bool {
     rt::effective_mode() == rt::RtMode::GtxMiss
+}
+
+/// Returns true when RT shadow toggles should default to raster cascade shadows:
+/// always in `LARP_RT=gtx-miss`, and in `LARP_RT=soft-bvh` unless
+/// `LARP_SOFT_BVH_RT_SHADOWS=1` is set (keeping GTX compute budget focused on
+/// indoor RTGI and reflection traversal).
+pub fn use_raster_shadows() -> bool {
+    match rt::effective_mode() {
+        rt::RtMode::GtxMiss => true,
+        rt::RtMode::SoftBvh => !std::env::var("LARP_SOFT_BVH_RT_SHADOWS").is_ok_and(|value| {
+            let value = value.trim();
+            value == "1" || value.eq_ignore_ascii_case("on") || value.eq_ignore_ascii_case("true")
+        }),
+        _ => false,
+    }
 }
 
 fn enabled_by_default(name: &str) -> bool {

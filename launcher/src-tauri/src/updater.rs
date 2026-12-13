@@ -474,6 +474,11 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
                 if nested != "191ecaed66eea3b1.compute.dxil" {
                     return None;
                 }
+            } else if name == "gtx-miss" {
+                let nested = iter.next()?.as_os_str().to_str()?;
+                if !matches!(nested, "2dc364df5d3278b8.compute.dxil" | "940c2635dc1312f4.compute.dxil") {
+                    return None;
+                }
             } else if !crate::pcsetup::release_shader_name(name) {
                 return None;
             }

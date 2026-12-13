@@ -388,6 +388,19 @@ pub(crate) fn site(n: u32) -> Option<&'static Site> {
     TABLE.iter().flat_map(|e| e.sites.iter()).nth(n as usize)
 }
 
+/// The program hash owning site ordinal `n`.
+pub(crate) fn site_hash(n: u32) -> Option<u64> {
+    let mut first = 0u32;
+    for e in TABLE {
+        let len = e.sites.len() as u32;
+        if n < first + len {
+            return Some(e.hash);
+        }
+        first += len;
+    }
+    None
+}
+
 /// The structure view of the site with ordinal `n`: the place of its view load among the
 /// distinct view loads of its program's sites, in table order ([`SLOT_RTAS`]).
 pub fn view_slot(n: u32) -> Option<u32> {

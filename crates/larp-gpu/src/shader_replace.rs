@@ -174,6 +174,14 @@ struct File {
 // system memory on Blackwell with the 616-620 Windows drivers (#552, #576).
 const SHADOW: ReplacementKey = (ReplacementHash(0x191e_caed_66ee_a3b1), "compute");
 
+// Screen-Space Radiance Probe GI sampling passes (opaque + SSS/translucent).
+// Under `LARP_RT=gtx-miss`, their `gtx-miss/` sidecar builds clamp specular
+// (`probeAtlasTex`) and translucent back-lit (`transProbeBuf`) radiance against
+// local diffuse GI so unoccluded outdoor sky/sun misses never blow out indoor
+// metallic, glossy, glass or plastic surfaces into white bloom.
+const GTX_GI_OPAQUE: ReplacementKey = (ReplacementHash(0x2dc3_64df_5d32_78b8), "compute");
+const GTX_GI_TRANS: ReplacementKey = (ReplacementHash(0x940c_2635_dc13_12f4), "compute");
+
 // #939 (ly05010419, LarpCity #5603): only bypass the Blackwell workaround
 // for the known structured -O3 build (DXC 1.8.2502.11, cs_6_6, -Qstrip_reflect).
 // load() validates the container and recalculates this digest. Older packs,
@@ -215,6 +223,8 @@ struct Replacements {
     files: HashMap<ReplacementKey, File>,
     // The folder opens before adapter selection. Only the affected host reads this file.
     shadow_od: OnceLock<Option<File>>,
+    // GTX-miss sidecar builds for `2dc364df5d3278b8` and `940c2635dc1312f4`.
+    gtx_gi: [OnceLock<Option<File>>; 2],
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -252,7 +262,7 @@ struct Interface {
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let key = (ReplacementHash::parse(hash)?, stage);
-    files().active(key, crate::host::shadow_od())
+    files().active_for(key, crate::host::shadow_od(), crate::rt::gtx_clamp_gi_probes())
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -271,7 +281,7 @@ fn files() -> &'static Replacements {
 /// and `.interface`), for the pipeline warm manifest (`pipeline::manifest`).
 pub(crate) fn identity() -> [u8; 32] {
     match FOLDER.get() {
-        Some(Ok(files)) => files.identity(crate::host::shadow_od()),
+        Some(Ok(files)) => files.identity_for(crate::host::shadow_od(), crate::rt::gtx_clamp_gi_probes()),
         _ => *blake3::hash(b"no shader replacements").as_bytes(),
     }
 }
@@ -281,10 +291,58 @@ impl Replacements {
         key == SHADOW && guarded && self.files.get(&key).is_some_and(|base| !structured_shadow(&base.bytes))
     }
 
-    /// All lookups (including untranslated programs) and the warm manifest
-    /// must agree. A missing or refused sidecar never falls back to -O3.
+    fn gtx_gi_slot(key: ReplacementKey) -> Option<usize> {
+        if key == GTX_GI_OPAQUE {
+            Some(0)
+        } else if key == GTX_GI_TRANS {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
+        self.active_for(key, use_od, false)
+    }
+
+    /// All lookups (including untranslated programs) and the warm manifest
+    /// must agree. A missing or refused Blackwell sidecar never falls back to -O3;
+    /// a missing `gtx-miss` sidecar logs a hint and falls back to the base DXIL
+    /// so copying `vodka.exe` alone still boots cleanly.
+    fn active_for(&self, key: ReplacementKey, use_od: bool, use_gtx_gi: bool) -> Option<&File> {
         let base = self.files.get(&key)?;
+        if use_gtx_gi && let Some(slot) = Self::gtx_gi_slot(key) {
+            let sidecar = self.gtx_gi[slot]
+                .get_or_init(|| {
+                    let path = base.path.parent()?.join("gtx-miss").join(base.path.file_name()?);
+                    match load(&path) {
+                        Ok((_, mut gtx)) if gtx.bytes != base.bytes => {
+                            gtx.views.clone_from(&base.views);
+                            gtx.interface.clone_from(&base.interface);
+                            gtx.heap = base.heap;
+                            tracing::info!(
+                                file = %path.display(),
+                                "gtx-miss: using indoor glare/bloom clamped GI probe replacement"
+                            );
+                            Some(gtx)
+                        }
+                        result => {
+                            let why = result
+                                .err()
+                                .unwrap_or_else(|| "identical to the base shader".to_owned());
+                            tracing::warn!(
+                                file = %path.display(),
+                                %why,
+                                "gtx-miss: sidecar not found (copy target/shader-replace/gtx-miss next to vodka.exe for full specular/translucent glare fix); using base shader"
+                            );
+                            None
+                        }
+                    }
+                })
+                .as_ref();
+            return Some(sidecar.unwrap_or(base));
+        }
         if !self.needs_sidecar(key, use_od) {
             return Some(base);
         }
@@ -309,15 +367,24 @@ impl Replacements {
             .as_ref()
     }
 
+    #[cfg(test)]
     fn identity(&self, use_od: bool) -> [u8; 32] {
+        self.identity_for(use_od, false)
+    }
+
+    fn identity_for(&self, use_od: bool, use_gtx_gi: bool) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
         let mut keys: Vec<_> = self.files.keys().copied().collect();
         keys.sort_unstable_by_key(|k| (k.0.0, k.1));
         hash.update(&(keys.len() as u64).to_le_bytes());
         for key in keys {
-            let file = self.active(key, use_od);
+            let file = self.active_for(key, use_od, use_gtx_gi);
             if self.needs_sidecar(key, use_od) {
                 hash.update(b"nvidia-od");
+                hash.update(&[u8::from(file.is_some())]);
+            }
+            if use_gtx_gi && Self::gtx_gi_slot(key).is_some() {
+                hash.update(b"gtx-miss");
                 hash.update(&[u8::from(file.is_some())]);
             }
             let Some(file) = file else { continue };
@@ -470,7 +537,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         refused,
         "shader replacements: folder read"
     );
-    Ok(Replacements { files, shadow_od: OnceLock::new() })
+    Ok(Replacements { files, shadow_od: OnceLock::new(), gtx_gi: [OnceLock::new(), OnceLock::new()] })
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -896,6 +963,17 @@ pub fn untranslated(hash: &str, stage: &str) {
 /// kind.
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
     let file = file(hash, stage)?;
+    if (!file.views.is_empty() || file.heap)
+        && crate::rt::effective_mode() != crate::rt::RtMode::Hardware
+    {
+        tracing::debug!(
+            hash,
+            stage,
+            mode = ?crate::rt::effective_mode(),
+            "shader replacement skipped (untranslated): requires DXR tier 1.1 RayQuery"
+        );
+        return None;
+    }
     let f = file.interface.as_ref()?;
     let refuse = |why: String| {
         REFUSED.fetch_add(1, Relaxed);
@@ -1126,6 +1204,7 @@ mod tests {
         let folder = |base, od: Option<u8>| Replacements {
             files: [(SHADOW, file(base)), (pixel, file(3)), (other, file(4))].into(),
             shadow_od: od.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
+            gtx_gi: [OnceLock::new(), OnceLock::new()],
         };
         let mut structured = folder(1, None);
         let base = structured.files.get_mut(&SHADOW).unwrap();

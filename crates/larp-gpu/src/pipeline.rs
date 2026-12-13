@@ -888,12 +888,21 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
-    if hashes.is_empty() || shaders.iter().any(|shader| shader.cull) {
+    if shaders.iter().any(|shader| shader.cull) {
         return None;
+    }
+    if !hashes.is_empty() {
+        if let Some(found) = shaders
+            .iter()
+            .find(|shader| hashes.contains(&shader.hash))
+            .map(|shader| shader.hash.as_str())
+        {
+            return Some(found);
+        }
     }
     shaders
         .iter()
-        .find(|shader| hashes.contains(&shader.hash))
+        .find(|shader| shader.stage == "compute" && crate::rt::gtx_skips_shader(&shader.hash))
         .map(|shader| shader.hash.as_str())
 }
 

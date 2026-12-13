@@ -1,18 +1,15 @@
 @echo off
 setlocal
+rem Vodka-GTX RECOMMENDED crash-free mode for GTX 1660 / non-DXR GPUs.
+rem Uses stable gtx-miss + SSR-only reflections + clamped specular/translucent GI probes
+rem + shadowed IrradianceCache_ShadowTrace (no indoor glare/bloom, no TDR crashes).
 set LARP_RT=gtx-miss
-set LARP_GTX_AMBIENT_FLOOR=0.085
-set LARP_GTX_SKY_BOUNCE=0.560
-set LARP_GTX_SHADOW_GAMMA=1.280
-set LARP_GTX_BOUNCE_WARMTH=0.420
-set RUST_LOG=info,larp_gpu::rt=debug,larp_gpu::shader_replace=info
-
-if not exist "vodka.exe" (
-    echo [ERROR] Put run-vodka-gtx.bat next to vodka.exe inside dist\vodka-win64
-    pause
-    exit /b 1
+set LARP_GTX_REFLECTION_MODE=ssr-only
+if "%~1"=="" (
+  if exist "%~dp0vodka-launcher.exe" (
+    start "" "%~dp0vodka-launcher.exe"
+    exit /b 0
+  )
 )
-
-echo Launching VODKA with LARP_RT=%LARP_RT% ...
-vodka.exe %*
+"%~dp0vodka.exe" %*
 endlocal

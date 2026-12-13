@@ -299,6 +299,7 @@ function Get-ShaderOutput([IO.FileInfo]$source, [string]$name) {
 # Only this compute shader has an unoptimized Blackwell variant. Keep the
 # relative paths explicit so an old or unrelated output cannot enter the ZIP.
 $shadowName = '191ecaed66eea3b1.compute.dxil'
+$gtxGiNames = @('2dc364df5d3278b8.compute.dxil', '940c2635dc1312f4.compute.dxil')
 $shaderFiles = [ordered]@{}
 foreach ($source in $sources) {
     $name = if ($source.Extension -eq '.hlsl') {
@@ -314,6 +315,14 @@ foreach ($source in $sources) {
             throw "Blackwell shader '$odName' is identical to the optimized shader. Rebuild before packaging."
         }
         $shaderFiles[$odName] = $od
+    }
+    if ($name -in $gtxGiNames) {
+        $gtxName = "gtx-miss/$name"
+        $gtx = Get-ShaderOutput $source $gtxName
+        if ((Get-FileHash -LiteralPath $gtx.FullName).Hash -eq (Get-FileHash -LiteralPath $shaderFiles[$name].FullName).Hash) {
+            throw "GTX-miss shader '$gtxName' is identical to the base shader. Rebuild before packaging."
+        }
+        $shaderFiles[$gtxName] = $gtx
     }
 }
 
@@ -370,6 +379,16 @@ if (Test-Path -LiteralPath $release) {
                     }
                     continue
                 }
+                if ($item.Name -eq 'shader-replace' -and $file.PSIsContainer -and $file.Name -eq 'gtx-miss' -and
+                    -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    foreach ($gtx in Get-ChildItem -LiteralPath $file.FullName -Force) {
+                        if ($gtx.PSIsContainer -or ($gtx.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                            $gtx.Name -notin $gtxGiNames) {
+                            throw "Move '$($gtx.FullName)' out of the release folder before rebuilding."
+                        }
+                    }
+                    continue
+                }
                 if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                     $file.Name -notmatch $subfolders[$item.Name]) {
                     throw "Move '$($file.FullName)' out of the release folder before rebuilding."
@@ -393,6 +412,9 @@ try {
     }
     if ($shaderFiles.Contains("nvidia-od/$shadowName")) {
         New-Item -ItemType Directory -Path (Join-Path $payload 'shader-replace\nvidia-od') | Out-Null
+    }
+    if ($gtxGiNames | Where-Object { $shaderFiles.Contains("gtx-miss/$_") }) {
+        New-Item -ItemType Directory -Path (Join-Path $payload 'shader-replace\gtx-miss') | Out-Null
     }
     foreach ($name in $shaderFiles.Keys) {
         Copy-Item -LiteralPath $shaderFiles[$name].FullName -Destination (Join-Path $payload "shader-replace/$name")

@@ -843,6 +843,7 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let draw_scale = draw_scale_value(&s.opts);
+    let raster_shadows = larp_gpu::use_raster_shadows();
     let raster_fallback = larp_gpu::use_raster_shadows_and_reflections();
     let mut ours = Vec::new();
     for o in &mut s.opts {
@@ -850,13 +851,24 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        let auto_raster = if o.written().is_none() && raster_fallback {
+        // Under `LARP_RT=gtx-miss` and `LARP_RT=soft-bvh` (unless
+        // `LARP_SOFT_BVH_RT_SHADOWS=1`), default RT shadow toggles to raster
+        // cascade shadows to preserve GTX frame rate. Under `gtx-miss`, also
+        // lower reflection quality to `low` (0.0) and keep SSR water reflections
+        // enabled; indoor sky-reflection glare suppression is handled in
+        // `larp_gpu::rt::gtx_skips_shader`.
+        let auto_raster = if o.written().is_none() {
             match o.def.key {
                 "rt_directional_shadows"
                 | "rt_local_shadows"
                 | "rt_lod_light_shadows"
                 | "rt_dynamic_shadows"
-                | "reflection_quality" => Some(0.0),
+                    if raster_shadows =>
+                {
+                    Some(0.0)
+                }
+                "reflection_quality" if raster_fallback => Some(0.0),
+                "water_reflection_ssr" if raster_fallback => Some(1.0),
                 _ => None,
             }
         } else {

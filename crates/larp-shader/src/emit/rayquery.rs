@@ -129,8 +129,17 @@ impl<'a> Lower<'a> {
     fn ray_query(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<Traced, Why> {
         if crate::emit::rt_fallback() == crate::emit::RtFallback::Miss {
             let _ = guard;
+            // IrradianceCache_ShadowTrace[_WithFar] writes 0.5 (full unoccluded
+            // direct sunlight) on miss and 0.0 (shadowed) on hit. Returning hit
+            // prevents outdoor midday sunlight from leaking through roofs into
+            // every indoor irradiance probe (which blows out translucent bags,
+            // frosted glass and glossy specular probes inside buildings).
+            let shadowed = matches!(
+                sites::site_hash(s.site),
+                Some(0xf607_780a_a8e5_02d0 | 0x5f13_c955_0dc4_ab39)
+            );
             return Ok(Traced {
-                hit: self.s.m.bool(false),
+                hit: self.s.m.bool(shadowed),
                 t: site.needs_t().then(|| self.s.m.f32(0)),
             });
         }
