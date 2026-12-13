@@ -1,0 +1,439 @@
+# VODKA v0.7.0 GTX Lighting & Shadow Fix
+# Target repo: https://github.com/skuza-oss/vodka @ ad61e45734ef790fe2de3f16e425eb566e48fc2d
+# Mode bundle: both
+# Apply with: git apply --whitespace=nowarn vodka-gtx-lighting-fix.patch
+diff --git a/crates/larp-shader/src/emit/intersect.rs b/crates/larp-shader/src/emit/intersect.rs
+--- a/crates/larp-shader/src/emit/intersect.rs
++++ b/crates/larp-shader/src/emit/intersect.rs
+@@ -110,6 +110,19 @@
+         let pointer = x[0];
++        if crate::emit::rt_fallback() == crate::emit::RtFallback::Miss {
++            let c = self.cur;
++            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
++            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
++            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
++            let none = self.s.m.i32(bvh::NONE);
++            let miss = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
++            for (k, miss_val) in miss.into_iter().enumerate() {
++                let v = self.s.m.select(c, is_box, none, miss_val);
++                self.write(inst, Reg::V(dst + k as u8), v, guard);
++            }
++            return Ok(());
++        }
+         let pointer_high = wide.then(|| x[1]);
+
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -843,10 +843,23 @@
+     let draw_scale = draw_scale_value(&s.opts);
++    let raster_fallback = larp_gpu::use_raster_shadows_and_reflections();
+     let mut ours = Vec::new();
+     for o in &mut s.opts {
+         // SAFETY: the caller's block.
+         let Some(was) = (unsafe { get(block, o.def.target) }) else {
+             continue;
+         };
+-        match o.written() {
++        let auto_raster = if o.written().is_none() && raster_fallback {
++            match o.def.key {
++                "rt_directional_shadows"
++                | "rt_local_shadows"
++                | "rt_lod_light_shadows"
++                | "rt_dynamic_shadows"
++                | "reflection_quality" => Some(0.0),
++                _ => None,
++            }
++        } else {
++            None
++        };
++        match o.written().or(auto_raster) {
+
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -143,6 +143,13 @@
++/// Returns true when the host GPU lacks DXR Tier 1.1 and the GTX miss fallback
++/// is active, so RT shadows and reflections default to raster paths.
++pub fn use_raster_shadows_and_reflections() -> bool {
++    rt::effective_mode() == rt::RtMode::GtxMiss
++}
++
+ fn enabled_by_default(name: &str) -> bool {
+
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -198,21 +198,74 @@
+ static READY: OnceLock<Option<Ready>> = OnceLock::new();
+ 
+-/// `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS.
+-fn off() -> bool {
+-    static OFF: OnceLock<bool> = OnceLock::new();
+-    *OFF.get_or_init(|| {
++/// Ray-tracing execution mode controlled by `LARP_RT`.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) enum RtMode {
++    /// Hardware DXR Tier 1.1 inline ray queries (RTX / RDNA2+).
++    Hardware,
++    /// Hardware DXR bindings present, rays intersect an empty TLAS.
++    EmptyTlas,
++    /// Non-DXR 1.1 fast path (GTX 10xx/16xx): emit valid SM 6.6 ray misses
++    /// so IrradianceCache and shadow dispatches run instead of dropping to black.
++    GtxMiss,
++    /// Non-DXR 1.1 accurate path: allow XboxBvhBuilder.dll pipelines and keep
++    /// the console BVH walk lowered via `larp_shader::emit::intersect`.
++    SoftBvh,
++}
++
++pub(crate) fn requested_mode() -> RtMode {
++    static MODE: OnceLock<RtMode> = OnceLock::new();
++    *MODE.get_or_init(|| {
+         let value = std::env::var("LARP_RT").unwrap_or_default();
+         match value.trim().to_ascii_lowercase().as_str() {
+             "off" => {
+                 tracing::info!("host ray tracing: LARP_RT=off, rays trace against an empty TLAS");
+-                true
++                RtMode::EmptyTlas
+             }
+-            "" | "hardware" => false,
++            "gtx-miss" | "miss" => {
++                tracing::info!("host ray tracing: LARP_RT=gtx-miss, shaders emit non-DXR ray misses");
++                RtMode::GtxMiss
++            }
++            "soft-bvh" | "software" => {
++                tracing::info!("host ray tracing: LARP_RT=soft-bvh, using software BVH traversal");
++                RtMode::SoftBvh
++            }
++            "" | "hardware" => RtMode::Hardware,
+             value => {
+                 tracing::warn!(value, "host ray tracing: invalid LARP_RT, using hardware");
+-                false
++                RtMode::Hardware
+             }
+         }
+     })
+ }
++
++fn probe_device_tier() -> i32 {
++    static DEVICE_TIER: OnceLock<i32> = OnceLock::new();
++    if let Some(&cached) = DEVICE_TIER.get() {
++        return cached;
++    }
++    let Some(host) = host() else {
++        return -1;
++    };
++    *DEVICE_TIER.get_or_init(|| {
++        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
++        // SAFETY: a plain query into a struct of its size.
++        let asked = unsafe {
++            host.device.CheckFeatureSupport(
++                D3D12_FEATURE_D3D12_OPTIONS5,
++                (&raw mut options).cast(),
++                size_of_val(&options) as u32,
++            )
++        };
++        let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
++        TIER.store(tier.max(0) as u64, Ordering::Relaxed);
++        tier
++    })
++}
++
++pub(crate) fn hw_available() -> bool {
++    let tier = probe_device_tier();
++    tier < 0 || tier >= D3D12_RAYTRACING_TIER_1_1.0
++}
++
++pub(crate) fn effective_mode() -> RtMode {
++    let mode = match requested_mode() {
++        RtMode::GtxMiss => RtMode::GtxMiss,
++        RtMode::SoftBvh => RtMode::SoftBvh,
++        RtMode::EmptyTlas if hw_available() => RtMode::EmptyTlas,
++        RtMode::Hardware if hw_available() => RtMode::Hardware,
++        _ => RtMode::GtxMiss,
++    };
++    sync_shader_fallback_for(mode);
++    mode
++}
++
++fn sync_shader_fallback_for(mode: RtMode) {
++    larp_shader::emit::set_rt_fallback(match mode {
++        RtMode::GtxMiss => larp_shader::emit::RtFallback::Miss,
++        RtMode::SoftBvh => larp_shader::emit::RtFallback::SoftBvh,
++        RtMode::Hardware | RtMode::EmptyTlas => larp_shader::emit::RtFallback::Hardware,
++    });
++}
++
++pub(crate) fn sync_shader_fallback() {
++    let _ = effective_mode();
++}
++
++pub(crate) fn soft_bvh() -> bool {
++    effective_mode() == RtMode::SoftBvh
++}
++
++fn off() -> bool {
++    matches!(effective_mode(), RtMode::EmptyTlas | RtMode::GtxMiss)
++}
+@@ -261,8 +314,12 @@
+     let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
+     TIER.store(tier as u64, Ordering::Relaxed);
+     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
+     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
+-        tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
++        let fallback = effective_mode();
++        tracing::warn!(
++            ?fallback,
++            "host ray tracing: GPU lacks DXR tier 1.1; activating GTX fallback to avoid dropped lighting passes"
++        );
+         return None;
+     }
+@@ -3021,7 +3078,10 @@
+ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
+-    if off() {
++    if effective_mode() == RtMode::GtxMiss {
++        return Some(if inputs == 0 { [0; 3] } else { [OFF_SIZE; 3] });
++    }
++    if effective_mode() == RtMode::EmptyTlas {
+         // Make the empty TLAS before the title creates views. The guest still
+         // needs a nonzero size for its result and both scratch allocations.
+         ready();
+         return Some(if inputs == 0 { [0; 3] } else { [OFF_SIZE; 3] });
+     }
+
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -146,5 +146,28 @@
+ pub use shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, mesh_report_cell, mesh_report_slot};
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++#[repr(u8)]
++pub enum RtFallback {
++    Hardware = 0,
++    Miss = 1,
++    SoftBvh = 2,
++}
++
++static RT_FALLBACK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
++
++pub fn set_rt_fallback(mode: RtFallback) {
++    RT_FALLBACK.store(mode as u8, std::sync::atomic::Ordering::Release);
++}
++
++pub fn rt_fallback() -> RtFallback {
++    match RT_FALLBACK.load(std::sync::atomic::Ordering::Acquire) {
++        1 => RtFallback::Miss,
++        2 => RtFallback::SoftBvh,
++        _ => match std::env::var("LARP_RT").ok().as_deref().map(str::trim) {
++            Some("gtx-miss" | "miss") => RtFallback::Miss,
++            Some("soft-bvh" | "software") => RtFallback::SoftBvh,
++            _ => RtFallback::Hardware,
++        },
++    }
++}
+@@ -395,10 +418,14 @@
+-    // Host ray queries in place of listed structure walks ([`sites`]); as before if that
+-    // form does not translate.
+-    if let Some(q) = sites::substituted(&c, &native, &p) {
+-        match translate_built(&c, &native, &q) {
+-            Ok(shader) => return Ok(shader),
+-            Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
++    // Host ray queries in place of listed structure walks ([`sites`]); skipped in SoftBvh
++    // so `emit/intersect.rs` lowers the console BVH walk directly to compute DXIL.
++    if rt_fallback() != RtFallback::SoftBvh {
++        if let Some(q) = sites::substituted(&c, &native, &p) {
++            match translate_built(&c, &native, &q) {
++                Ok(shader) => return Ok(shader),
++                Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
++            }
+         }
+     }
+
+diff --git a/crates/larp-shader/src/emit/rayquery.rs b/crates/larp-shader/src/emit/rayquery.rs
+--- a/crates/larp-shader/src/emit/rayquery.rs
++++ b/crates/larp-shader/src/emit/rayquery.rs
+@@ -119,6 +119,14 @@
+     fn ray_query(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<Traced, Why> {
++        if crate::emit::rt_fallback() == crate::emit::RtFallback::Miss {
++            let _ = guard;
++            return Ok(Traced {
++                hit: self.s.m.bool(false),
++                t: site.needs_t().then(|| self.s.m.f32(0)),
++            });
++        }
+         let Ray { handle, tmax, origin, direction, tmin, ray: _ } = self.site_ray(inst, s, site)?;
+@@ -231,6 +239,13 @@
+     fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
++        if crate::emit::rt_fallback() == crate::emit::RtFallback::Miss {
++            let zero = self.s.m.i32(0);
++            let traced = self.s.m.bool(false);
++            self.ray_queries.insert(s.site, OpenQuery { rq: zero, traced, ray: [zero; 8] });
++            return Ok(());
++        }
+         let guard = self.guard(b, i)?;
+@@ -270,6 +285,12 @@
+     fn ray_proceed(&mut self, inst: &Inst, s: Synthetic) -> Result<(), Why> {
++        if crate::emit::rt_fallback() == crate::emit::RtFallback::Miss {
++            let zero = self.s.m.i32(0);
++            self.write_placed(inst, s.proceed(), zero, None);
++            return Ok(());
++        }
+         let (rq, traced, _) = self.open_query(s)?;
+@@ -335,6 +356,17 @@
+     fn ray_candidate(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
+         let body = site.body.as_ref().ok_or("a candidate at a site without a body")?;
++        if crate::emit::rt_fallback() == crate::emit::RtFallback::Miss {
++            let guard = self.guard(b, i)?;
++            let zero = self.s.m.i32(0);
++            for &(reg, _) in body.candidates {
++                self.write_placed(inst, Reg::V(reg), zero, guard);
++            }
++            for reg in s.candidate_fields() {
++                self.write_placed(inst, reg, zero, guard);
++            }
++            return Ok(());
++        }
+         let (rq, _, _) = self.open_query(s)?;
+@@ -380,6 +412,9 @@
+     fn ray_commit(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
+         let body = site.body.as_ref().ok_or("a commit at a site without a body")?;
++        if crate::emit::rt_fallback() == crate::emit::RtFallback::Miss {
++            return Ok(());
++        }
+         let (rq, _, _) = self.open_query(s)?;
+@@ -411,6 +446,24 @@
+     fn ray_committed(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
++        if crate::emit::rt_fallback() == crate::emit::RtFallback::Miss {
++            let guard = self.guard(b, i)?;
++            let zero = self.s.m.i32(0);
++            for &(reg, meaning) in site.outputs {
++                let v = match meaning {
++                    Meaning::Hit | Meaning::Instance | Meaning::Zero => zero,
++                    Meaning::CommittedTOrEntry | Meaning::HitKind | Meaning::BaryI | Meaning::BaryJ => {
++                        let entry = inst.read(Reg::V(reg)).ok_or("an unread output register")?;
++                        self.i32_of(entry)?
++                    }
++                    Meaning::T => return Err("an output the committed hit cannot give"),
++                };
++                self.write_placed(inst, Reg::V(reg), v, guard);
++            }
++            for reg in s.committed_fields() {
++                self.write_placed(inst, reg, zero, guard);
++            }
++            return Ok(());
++        }
+         let (rq, traced, ray) = self.open_query(s)?;
+
+diff --git a/crates/larp-gpu/src/shader_replace.rs b/crates/larp-gpu/src/shader_replace.rs
+--- a/crates/larp-gpu/src/shader_replace.rs
++++ b/crates/larp-gpu/src/shader_replace.rs
+@@ -713,6 +713,18 @@
+ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+     let file = file(hash, stage)?;
++    if (!file.views.is_empty() || file.heap)
++        && crate::rt::effective_mode() != crate::rt::RtMode::Hardware
++    {
++        tracing::debug!(
++            hash,
++            stage,
++            mode = ?crate::rt::effective_mode(),
++            "shader replacement skipped: requires DXR tier 1.1 RayQuery"
++        );
++        return None;
++    }
+     let with = match with_views(host, &file.views) {
+
+diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
+--- a/crates/larp-gpu/src/shader_cache.rs
++++ b/crates/larp-gpu/src/shader_cache.rs
+@@ -180,5 +180,7 @@
+         // with another clamp must not be served.
+         crate::descriptor::host::probe_view_limit();
++        crate::rt::sync_shader_fallback();
++        hash.update(&[larp_shader::emit::rt_fallback() as u8]);
+         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
+
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -111,5 +111,6 @@
+     "LARP_MESH_EDGE_FLAGS",
+     "LARP_MESH_EXACT",
++    "LARP_RT",
+     "LARP_NO_LIVE_QUADS",
+     "LARP_PLAIN_INTS",
+ ];
+
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -971,5 +971,5 @@
+     let host = make::Pending::new(shaders.clone(), graphics);
+-    let builder = of_builder(&shaders);
++    let builder = !crate::rt::soft_bvh() && of_builder(&shaders);
+
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -4130,6 +4130,9 @@
+                     if srv && larp_shader::emit::sites::is_rtas_slot(slot) {
+                         // Ours: the host top level of the structure view the shader's
+                         // query traces (`crate::rt`).
++                        if crate::rt::effective_mode() == crate::rt::RtMode::GtxMiss {
++                            continue;
++                        }
+                         let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
+@@ -4888,7 +4891,7 @@
+         // The console's structure builder never runs (`crate::bvh`): reached only with its
+         // calls not hooked.
+-        if crate::pipeline::is_builder(self.pipeline as This) {
++        if !crate::rt::soft_bvh() && crate::pipeline::is_builder(self.pipeline as This) {
+             DROPPED.fetch_add(1, Ordering::Relaxed);
+@@ -7764,7 +7767,7 @@
+             return false;
+         }
+-        if crate::pipeline::is_builder(self.pipeline as This) {
++        if !crate::rt::soft_bvh() && crate::pipeline::is_builder(self.pipeline as This) {
+             return false;
+         }
+
+diff --git a/gtx_ambient_fallback.hlsli b/gtx_ambient_fallback.hlsli
+new file mode 100644
+--- /dev/null
++++ b/gtx_ambient_fallback.hlsli
+@@ -0,0 +1,34 @@
++#ifndef VODKA_GTX_AMBIENT_FALLBACK_HLSLI
++#define VODKA_GTX_AMBIENT_FALLBACK_HLSLI
++
++// Calibrated from VODKA GTX Fix simulator for IrradianceCache miss fallback
++// Target shaders: b58eb3ca6ee46427 (GatherVBuffer_WithFar), f607780aa8e502d0 (ShadowTrace_WithFar)
++static const float GTX_AMBIENT_FLOOR     = 0.085;
++static const float GTX_SKY_BOUNCE        = 0.560;
++static const float GTX_SHADOW_GAMMA      = 1.280;
++static const float GTX_CONTACT_DARKENING = 0.280;
++static const float GTX_HIGHLIGHT_PROTECT = 0.860;
++static const float3 GTX_BOUNCE_TINT      = float3(1.176, 1.034, 0.849);
++
++float3 EvalGtxIndirectBounce(float3 worldNormal, float3 skyColor, float3 groundColor, float ssao) {
++    float up = saturate(worldNormal.y * 0.5 + 0.5);
++    float3 hemi = lerp(groundColor * 0.55, skyColor, pow(up, 1.0 / max(GTX_SHADOW_GAMMA, 0.25)));
++    float aoTerm = lerp(1.0, saturate(ssao), GTX_CONTACT_DARKENING);
++    float3 bounced = hemi * GTX_SKY_BOUNCE * GTX_BOUNCE_TINT;
++    return max(bounced, skyColor * GTX_AMBIENT_FLOOR * GTX_BOUNCE_TINT) * aoTerm;
++}
++
++float EvalGtxShadowVisibility(float3 worldNormal, float3 toSunDir, float cascadeShadow) {
++    float ndotl = saturate(dot(normalize(worldNormal), normalize(toSunDir)));
++    float wrap = saturate((ndotl + 0.25) / 1.25);
++    float softFactor = lerp(GTX_AMBIENT_FLOOR * 2.2, 1.0, pow(wrap, GTX_SHADOW_GAMMA));
++    return saturate(min(cascadeShadow, softFactor));
++}
++
++float3 LiftCrushedShadowLinear(float3 linearRgb, float3 bounceEstimate) {
++    float luma = dot(linearRgb, float3(0.2126, 0.7152, 0.0722));
++    float shadowWeight = pow(saturate(1.0 - luma / max(GTX_HIGHLIGHT_PROTECT, 0.05)), 2.0);
++    return linearRgb + bounceEstimate * shadowWeight;
++}
++
++#endif // VODKA_GTX_AMBIENT_FALLBACK_HLSLI
