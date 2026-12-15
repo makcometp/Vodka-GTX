@@ -315,15 +315,34 @@ impl Replacements {
         if use_gtx_gi && let Some(slot) = Self::gtx_gi_slot(key) {
             let sidecar = self.gtx_gi[slot]
                 .get_or_init(|| {
-                    let path = base.path.parent()?.join("gtx-miss").join(base.path.file_name()?);
-                    match load(&path) {
+                    let file_name = base.path.file_name()?;
+                    let primary = base.path.parent()?.join("gtx-miss").join(file_name);
+                    let fallback = std::env::current_exe().ok().and_then(|exe| {
+                        exe.parent()?
+                            .parent()
+                            .and_then(Path::parent)
+                            .map(|root| root.join("shader-replace").join("gtx-miss").join(file_name))
+                    });
+                    let mut chosen = primary.clone();
+                    let mut result = load(&primary);
+                    if result.is_err()
+                        && let Some(fb) = fallback
+                        && fb != primary
+                    {
+                        let fb_res = load(&fb);
+                        if fb_res.is_ok() {
+                            chosen = fb;
+                            result = fb_res;
+                        }
+                    }
+                    match result {
                         Ok((_, mut gtx)) if gtx.bytes != base.bytes => {
                             gtx.views.clone_from(&base.views);
                             gtx.interface.clone_from(&base.interface);
                             gtx.heap = base.heap;
                             tracing::info!(
-                                file = %path.display(),
-                                "gtx-miss: using indoor glare/bloom clamped GI probe replacement"
+                                file = %chosen.display(),
+                                "gtx-miss: using calibrated GTX shadow bounce + glare-preserving GI replacement"
                             );
                             Some(gtx)
                         }
@@ -332,9 +351,13 @@ impl Replacements {
                                 .err()
                                 .unwrap_or_else(|| "identical to the base shader".to_owned());
                             tracing::warn!(
-                                file = %path.display(),
+                                file = %chosen.display(),
                                 %why,
-                                "gtx-miss: sidecar not found (copy target/shader-replace/gtx-miss next to vodka.exe for full specular/translucent glare fix); using base shader"
+                                "gtx-miss: sidecar not found (copy target/shader-replace/gtx-miss next to vodka.exe for GTX shadow & glare fix); using base shader"
+                            );
+                            eprintln!(
+                                "[Vodka-GTX] WARNING: sidecar missing or stale at {} ({why}). Copy shader-replace\\gtx-miss\\ next to vodka.exe!",
+                                chosen.display()
                             );
                             None
                         }

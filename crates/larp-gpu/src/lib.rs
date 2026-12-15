@@ -222,6 +222,21 @@ pub fn use_raster_shadows_and_reflections() -> bool {
     rt::effective_mode() == rt::RtMode::GtxMiss
 }
 
+/// Returns true when hardware DXR is unavailable and `gtx-miss` is active,
+/// meaning RT shadow passes return misses and must always fall back to raster
+/// cascade and screen-space shadows (even if a saved config had RT shadows on).
+pub fn force_raster_shadows() -> bool {
+    rt::effective_mode() == rt::RtMode::GtxMiss
+}
+
+/// Returns true when `gtx-miss` should force `reflection_quality` to `low` (0.0)
+/// so alpha/glass/mirror surfaces use raster cubemaps and reflection probes instead
+/// of unpopulated RT reflection V-buffers.
+pub fn force_raster_reflections() -> bool {
+    rt::effective_mode() == rt::RtMode::GtxMiss
+        && rt::gtx_reflection_mode() != rt::GtxReflectionMode::Raw
+}
+
 /// Returns true when RT shadow toggles should default to raster cascade shadows:
 /// always in `LARP_RT=gtx-miss`, and in `LARP_RT=soft-bvh` unless
 /// `LARP_SOFT_BVH_RT_SHADOWS=1` is set (keeping GTX compute budget focused on

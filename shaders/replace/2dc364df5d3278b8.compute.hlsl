@@ -38,6 +38,10 @@ static const uint BUF_MAX_INDEX  = 134217727u;
 
 static const float INV_PI = 0.318309873f;
 
+#ifdef LARP_GTX_MISS
+#include "gtx_ambient_fallback.hlsli"
+#endif
+
 uint table_word_at(uint table_dw_base, uint entry_byte_off)
 {
     return t_tables.Load(table_dw_base + (entry_byte_off >> 3u));
@@ -589,7 +593,23 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         diffIrr = mad(skyContrib, radialFade, diffIrr);
     }
 
-    float3 diffFinal = (diffIrr * hfTint) * expCur.y;
+    float3 diffExposed = max(diffIrr * hfTint, 0.0f);
+#ifdef LARP_GTX_MISS
+    // Under LARP_RT=gtx-miss, IrradianceCache_ShadowTrace returns occluded (0.0) to stop
+    // outdoor sun leaking through roofs, and ScreenProbes miss under overhangs/vehicles.
+    // Lift crushed shadow pockets in exposed space AFTER `* hfTint` (so heightfield
+    // roof/canopy tinting cannot crush overhang shadows to (1,1,1) black) and BEFORE
+    // `* expCur.y` (so closed interiors never blow out by 10x-25x under auto-exposure).
+    float3 gtxSkyTint = max(asfloat(envBuf.Load3(raw_off(envBase, 1276u))), 0.0f);
+    float  gtxSkyLum  = max(dot(gtxSkyTint, float3(0.2126f, 0.7152f, 0.0722f)), 1e-4f);
+    float3 gtxSkyNorm = clamp(gtxSkyTint / gtxSkyLum, float3(0.60f, 0.60f, 0.60f), float3(1.30f, 1.30f, 1.30f));
+    float  gtxIndoorScale = lerp(1.00f, 0.45f, saturate((expCur.x - 2.0f) * 0.16666667f));
+    float3 gtxSkyRef    = gtxSkyNorm * (0.92f * gtxIndoorScale);
+    float3 gtxGroundRef = gtxSkyNorm * (0.58f * gtxIndoorScale);
+    float3 gtxBounce    = EvalGtxIndirectBounce(N, gtxSkyRef, gtxGroundRef, aoFinal);
+    diffExposed = LiftCrushedShadowLinear(diffExposed, gtxBounce);
+#endif
+    float3 diffFinal = diffExposed * expCur.y;
     if (packFlag != 0u)
     {
         RWTexture2D<float4> outDiffP = ResourceDescriptorHeap[min(tab1_448.y, NULL_VIEW_SLOT)];
@@ -704,12 +724,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
             float3 specRGB = lerp(s0rgb, s1rgb, mipFrac);
 #ifdef LARP_GTX_MISS
-            // Under LARP_RT=gtx-miss, ScreenProbes_TraceRays misses every ray and
-            // fills probeAtlasTex with unoccluded outdoor sky/sun HDR radiance.
-            // Cap specular GI against local diffuse GI (same un-exposed radiance
-            // space as diffFinal) so glossy metal, plastic, wet floors and skin
-            // inside buildings never explode into blinding white bloom.
-            specRGB = min(specRGB, max(diffFinal, 0.0f) * 0.15f);
+            // Smoothly compress missed outdoor sky-probe spikes in probeAtlasTex relative to
+            // local diffuse GI & contact AO so matte surfaces never look plastic, while keeping
+            // real specular highlights and glare ("bliki") intact.
+            specRGB = PreserveGtxSpecularGlare(specRGB, diffFinal, aoFinal, expCur.y);
 #endif
             if (sp == 0u)
             {

@@ -844,6 +844,8 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let draw_scale = draw_scale_value(&s.opts);
     let raster_shadows = larp_gpu::use_raster_shadows();
+    let force_raster = larp_gpu::force_raster_shadows();
+    let force_raster_refl = larp_gpu::force_raster_reflections();
     let raster_fallback = larp_gpu::use_raster_shadows_and_reflections();
     let mut ours = Vec::new();
     for o in &mut s.opts {
@@ -851,13 +853,24 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        // Under `LARP_RT=gtx-miss` and `LARP_RT=soft-bvh` (unless
-        // `LARP_SOFT_BVH_RT_SHADOWS=1`), default RT shadow toggles to raster
-        // cascade shadows to preserve GTX frame rate. Under `gtx-miss`, also
-        // lower reflection quality to `low` (0.0) and keep SSR water reflections
-        // enabled; indoor sky-reflection glare suppression is handled in
-        // `larp_gpu::rt::gtx_skips_shader`.
-        let auto_raster = if o.written().is_none() {
+        // Under `LARP_RT=gtx-miss`, force RT shadow toggles to raster cascade
+        // and screen-space shadows (RT shadow rays always miss without DXR 1.1),
+        // force `reflection_quality` to `low` (0.0) so glass/mirrors use raster
+        // cubemaps instead of skipped RT reflection buffers, boost raster shadow
+        // quality when unset, and keep water SSR + specular GI highlights ("bliki").
+        let forced_gtx_override = o.env.is_none()
+            && ((force_raster
+                && matches!(
+                    o.def.key,
+                    "rt_directional_shadows"
+                        | "rt_local_shadows"
+                        | "rt_lod_light_shadows"
+                        | "rt_dynamic_shadows"
+                ))
+                || (force_raster_refl && o.def.key == "reflection_quality"));
+        let auto_raster = if forced_gtx_override {
+            Some(0.0)
+        } else if o.written().is_none() {
             match o.def.key {
                 "rt_directional_shadows"
                 | "rt_local_shadows"
@@ -867,6 +880,11 @@ pub unsafe fn applying(block: *mut u8) {
                 {
                     Some(0.0)
                 }
+                "directional_shadow_quality" if raster_shadows && was < 2.0 => Some(2.0),
+                "local_shadow_quality" if raster_shadows && was < 2.0 => Some(2.0),
+                "directional_screen_space_shadow_quality" if raster_shadows && was < 2.0 => Some(2.0),
+                "world_height_shadow_quality" if raster_shadows && was < 2.0 => Some(2.0),
+                "shadow_soft_shadows" if raster_shadows && was < 1.0 => Some(1.0),
                 "reflection_quality" if raster_fallback => Some(0.0),
                 "water_reflection_ssr" if raster_fallback => Some(1.0),
                 _ => None,
@@ -874,7 +892,7 @@ pub unsafe fn applying(block: *mut u8) {
         } else {
             None
         };
-        match o.written().or(auto_raster) {
+        match if forced_gtx_override { auto_raster } else { o.written().or(auto_raster) } {
             None => {
                 if first
                     || o.title.is_none()

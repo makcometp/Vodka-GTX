@@ -68,6 +68,63 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+}
+
+fn collect_include_paths(dir: &Path, paths: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_include_paths(&path, paths);
+        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("hlsli" | "h")) {
+            paths.push(path);
+        }
+    }
+}
+
+fn include_fingerprint(shaders_dir: &Path) -> u64 {
+    let mut paths = Vec::new();
+    collect_include_paths(shaders_dir, &mut paths);
+    paths.sort();
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for path in paths {
+        if let Ok(rel) = path.strip_prefix(shaders_dir) {
+            fnv1a_update(&mut hash, rel.to_string_lossy().as_bytes());
+        }
+        fnv1a_update(&mut hash, &[0]);
+        if let Ok(bytes) = std::fs::read(&path) {
+            fnv1a_update(&mut hash, &bytes);
+        }
+        fnv1a_update(&mut hash, &[0xff]);
+    }
+    hash
+}
+
+fn shader_stamp(
+    src: &Path,
+    profile: &str,
+    opt: &str,
+    define: Option<&str>,
+    include_fp: u64,
+) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    fnv1a_update(&mut hash, profile.as_bytes());
+    fnv1a_update(&mut hash, b"|");
+    fnv1a_update(&mut hash, opt.as_bytes());
+    fnv1a_update(&mut hash, b"|");
+    fnv1a_update(&mut hash, define.unwrap_or("").as_bytes());
+    fnv1a_update(&mut hash, b"|");
+    fnv1a_update(&mut hash, &include_fp.to_le_bytes());
+    if let Ok(bytes) = std::fs::read(src) {
+        fnv1a_update(&mut hash, &bytes);
+    }
+    format!("{hash:016x}")
+}
+
 /// The newest include under `dir`, by modification time.
 fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -175,7 +232,17 @@ fn stage_replacements(out: &Path, built: &[PathBuf]) {
 // The output directory is locked across builds. Within a build every job
 // owns a distinct destination (and staging file). Limit parallel DXC memory
 // use even on large machines, and keep cargo -j1 serial.
-fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str, Option<&str>)>, failed: &mut Vec<String>) {
+struct CompileJob<'a> {
+    from: &'a Path,
+    to: PathBuf,
+    profile: &'a str,
+    opt: &'a str,
+    define: Option<&'a str>,
+    stamp_path: PathBuf,
+    stamp_val: String,
+}
+
+fn compile_pending(jobs: Vec<CompileJob<'_>>, failed: &mut Vec<String>) {
     if jobs.is_empty() {
         return;
     }
@@ -189,8 +256,12 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str, Option<&str>)>, failed
     let queue = std::sync::Mutex::new(jobs.into_iter());
     let worker = || {
         std::iter::from_fn(|| queue.lock().unwrap().next())
-            .filter_map(|(from, to, profile, opt, define)| {
-                compile(&compiler, from, &to, profile, opt, define).err()
+            .filter_map(|job| {
+                let res = compile(&compiler, job.from, &job.to, job.profile, job.opt, job.define);
+                if res.is_ok() {
+                    let _ = std::fs::write(&job.stamp_path, &job.stamp_val);
+                }
+                res.err()
             })
             .collect::<Vec<_>>()
     };
@@ -225,8 +296,11 @@ fn replacements() {
         .open(repo.join("target").join("shader-replace.lock"))
         .expect("open shader replacement build lock");
     guard.lock().expect("lock shader replacement outputs");
+    let stamps_dir = repo.join("target").join(".shader-replace-stamps");
+    std::fs::create_dir_all(&stamps_dir).unwrap_or_else(|e| panic!("{}: {e}", stamps_dir.display()));
     let mut include = None;
     newest_include(&shaders, &mut include);
+    let include_fp = include_fingerprint(&shaders);
     let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut built = Vec::new();
@@ -248,24 +322,50 @@ fn replacements() {
         let to = out.join(format!("{name}.{extension}"));
         built.push(to.clone());
         if kind != "hlsl" {
-            if modified(&to) < from
+            let differs = std::fs::read(&to).ok() != std::fs::read(path).ok();
+            if (modified(&to) < from || differs)
                 && let Err(e) = std::fs::copy(path, &to)
             {
                 failed.push(format!("{}: {e}", to.display()));
             }
             continue;
         }
-        let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
-        if !fresh(&to) {
-            jobs.push((path.as_path(), to, profile, "-O3", None));
+        // Check both timestamps and a content-hash stamp so unpacking fixed files over
+        // an existing build never skips DXC recompilation due to older archive mtimes.
+        let fresh = |to: &Path, stamp_path: &Path, expected_stamp: &str| {
+            modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include)
+                && std::fs::read_to_string(stamp_path).ok().as_deref() == Some(expected_stamp)
+        };
+        let base_stamp_path = stamps_dir.join(format!("{name}.stamp"));
+        let base_stamp_val = shader_stamp(path, profile, "-O3", None, include_fp);
+        if !fresh(&to, &base_stamp_path, &base_stamp_val) {
+            jobs.push(CompileJob {
+                from: path.as_path(),
+                to,
+                profile,
+                opt: "-O3",
+                define: None,
+                stamp_path: base_stamp_path,
+                stamp_val: base_stamp_val,
+            });
         }
         if name == "191ecaed66eea3b1.compute" {
             let dir = out.join("nvidia-od");
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             println!("cargo:rerun-if-changed={}", dir.display());
             let od = dir.join(format!("{name}.dxil"));
-            if !fresh(&od) {
-                jobs.push((path.as_path(), od, profile, "-Od", None));
+            let od_stamp_path = stamps_dir.join(format!("nvidia-od-{name}.stamp"));
+            let od_stamp_val = shader_stamp(path, profile, "-Od", None, include_fp);
+            if !fresh(&od, &od_stamp_path, &od_stamp_val) {
+                jobs.push(CompileJob {
+                    from: path.as_path(),
+                    to: od,
+                    profile,
+                    opt: "-Od",
+                    define: None,
+                    stamp_path: od_stamp_path,
+                    stamp_val: od_stamp_val,
+                });
             }
         }
         if matches!(name, "2dc364df5d3278b8.compute" | "940c2635dc1312f4.compute") {
@@ -273,8 +373,18 @@ fn replacements() {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             println!("cargo:rerun-if-changed={}", dir.display());
             let gtx = dir.join(format!("{name}.dxil"));
-            if !fresh(&gtx) {
-                jobs.push((path.as_path(), gtx, profile, "-O3", Some("LARP_GTX_MISS=1")));
+            let gtx_stamp_path = stamps_dir.join(format!("gtx-miss-{name}.stamp"));
+            let gtx_stamp_val = shader_stamp(path, profile, "-O3", Some("LARP_GTX_MISS=1"), include_fp);
+            if !fresh(&gtx, &gtx_stamp_path, &gtx_stamp_val) {
+                jobs.push(CompileJob {
+                    from: path.as_path(),
+                    to: gtx,
+                    profile,
+                    opt: "-O3",
+                    define: Some("LARP_GTX_MISS=1"),
+                    stamp_path: gtx_stamp_path,
+                    stamp_val: gtx_stamp_val,
+                });
             }
         }
     }

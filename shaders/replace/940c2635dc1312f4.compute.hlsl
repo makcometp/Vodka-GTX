@@ -45,6 +45,10 @@ static const uint BUF_MAX_INDEX    = 134217727u;
 static const float INV_PI      = 0.318309873f;
 static const float THREE_BY_PI = 0.954929531f;
 
+#ifdef LARP_GTX_MISS
+#include "gtx_ambient_fallback.hlsli"
+#endif
+
 uint table_word_at(uint table_dw_base, uint entry_byte_off)
 {
     return t_tables.Load(table_dw_base + (entry_byte_off >> 3u));
@@ -678,10 +682,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
         float3 transIrr = (transWSum > 0.0f) ? (transAcc / transWSum) : transFb;
 #ifdef LARP_GTX_MISS
-        // Under LARP_RT=gtx-miss, missed screen-probe rays fill transProbeBuf with
-        // unoccluded outdoor sky/sun radiance, turning indoor translucent/SSS objects
-        // (plastic bags, frosted glass shelves) into blinding white bloom sources.
-        float3 transContrib = min((transIrr * transTint) * expCur.x, max(diffIrr * 0.20f, 0.0f));
+        // Softly compress translucent/SSS back-lit probe spikes in exposed diffIrr space
+        // without multiplying GTX_AMBIENT_FLOOR by expCur.x (which over-brightens skin/cloth).
+        diffIrr = max(diffIrr, 0.0f);
+        float3 transRaw     = max(transIrr * transTint, 0.0f) * expCur.x;
+        float  transCeiling = max(dot(diffIrr, float3(0.2126f, 0.7152f, 0.0722f)), GTX_AMBIENT_FLOOR) * 0.25f;
+        float  transPeak    = max(transRaw.x, max(transRaw.y, transRaw.z));
+        float3 transContrib = transRaw / (1.0f + transPeak / max(transCeiling, 1e-4f));
         diffIrr += transContrib;
 #else
         diffIrr = mad(transIrr * transTint, expCur.x, diffIrr);
@@ -733,7 +740,18 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         diffIrr = mad(skyContrib, radialFade, diffIrr);
     }
 
-    float3 diffFinal = (diffIrr * hfTint) * expCur.y;
+    float3 diffExposed = max(diffIrr * hfTint, 0.0f);
+#ifdef LARP_GTX_MISS
+    float3 gtxSkyTint = max(asfloat(envBuf.Load3(raw_off(envBase, 1276u))), 0.0f);
+    float  gtxSkyLum  = max(dot(gtxSkyTint, float3(0.2126f, 0.7152f, 0.0722f)), 1e-4f);
+    float3 gtxSkyNorm = clamp(gtxSkyTint / gtxSkyLum, float3(0.60f, 0.60f, 0.60f), float3(1.30f, 1.30f, 1.30f));
+    float  gtxIndoorScale = lerp(1.00f, 0.45f, saturate((expCur.x - 2.0f) * 0.16666667f));
+    float3 gtxSkyRef    = gtxSkyNorm * (0.92f * gtxIndoorScale);
+    float3 gtxGroundRef = gtxSkyNorm * (0.58f * gtxIndoorScale);
+    float3 gtxBounce    = EvalGtxIndirectBounce(N, gtxSkyRef, gtxGroundRef, aoFinal);
+    diffExposed = LiftCrushedShadowLinear(diffExposed, gtxBounce);
+#endif
+    float3 diffFinal = diffExposed * expCur.y;
     if (packFlag != 0u)
     {
         RWTexture2D<float4> outDiffP = ResourceDescriptorHeap[min(tab1_448.y, NULL_VIEW_SLOT)];
@@ -848,9 +866,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
             float3 specRGB = lerp(s0rgb, s1rgb, mipFrac);
 #ifdef LARP_GTX_MISS
-            // Cap missed-ray outdoor sky/sun radiance in probeAtlasTex to a subtle
-            // fraction of local diffuse GI (same un-exposed radiance space as diffFinal).
-            specRGB = min(specRGB, max(diffFinal, 0.0f) * 0.15f);
+            // Keep specular highlights & surface glare ("bliki") clean while preventing
+            // outdoor sky-miss probes from making skin, cloth and props look plastic.
+            specRGB = PreserveGtxSpecularGlare(specRGB, diffFinal, aoFinal, expCur.y);
 #endif
             if (sp == 0u)
             {

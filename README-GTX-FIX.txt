@@ -5,21 +5,23 @@ Vodka-GTX — Стабильный фикс бликов и белого зас�
 1. Убран авто-запуск `soft-bvh` на GTX (именно он вызывал зависание GPU 5+ сек,
    ошибку `DXGI_ERROR_DEVICE_HUNG 0x887A0006` и сбой `0xC0000005` на GTX 1660 SUPER).
    По умолчанию снова активен стабильный и быстрый `LARP_RT=gtx-miss` (~46 FPS с XeSS FG).
-2. Режим отражений по умолчанию повышен с `no-sky-fallback` до `ssr-only`:
-   пропускаются все 4 `CS_DeferredFallback_*` и все 16 RT-шейдеров отражений
-   (`RaytraceVBuffer_*`, `Primary_GatherVBuffer*`, `GatherAlphaVBuffer*`,
-   `DeferredGather_*`, `CS_ResolveVBuffer_Voxels`), оставляя только чистый SSR.
+2. Режим отражений по умолчанию для `gtx-miss` очищен (`off` + `reflection_quality=low`):
+   пропускаются не только RT-отражения, но и альфа-resolve (`TemporalResolve1_Alpha`,
+   `CS_RayPrePass_Alpha`), убирая красно-зелёную мозаику на стёклах, зеркалах и пакетах,
+   оставляя чистые растровые cubemap-отражения и SSR на воде.
 3. Исправлена утечка прямого солнца сквозь крыши в пробы освещения:
    в `rayquery.rs` для `IrradianceCache_ShadowTrace` (`5f13c9550dc4ab39`) и
    `IrradianceCache_ShadowTrace_WithFar` (`f607780aa8e502d0`) под `gtx-miss`
    возвращается затенение (`0.0`), а не открытое солнце (`0.5`).
-4. Добавлены sidecar-шейдеры `shader-replace/gtx-miss/` для GI-семплеров
+4. Откалиброваны sidecar-шейдеры `shader-replace/gtx-miss/` для GI-семплеров
    `2dc364df5d3278b8.compute.hlsl` (opaque) и `940c2635dc1312f4.compute.hlsl` (SSS/translucent):
-   - ограничивают specular GI (`probeAtlasTex`) до безопасной доли локального диффузного GI
-     (убирает белые блики на мойке, тостере, бутылках, полу и плече персонажа);
-   - ограничивают translucent back-lit radiance (`transProbeBuf`), убирая ослепительное
-     белое свечение пластиковых пакетов и матового стекла.
-   На видеокартах RTX (DXR 1.1) эти sidecar-шейдеры не используются.
+   - поднимают проваленные в чёрный тени в `diffExposed` (ПОСЛЕ `* hfTint` и ДО `* expCur.y`),
+     поэтому тени под навесами/машинами не проваливаются в `(1,1,1)`, а закрытые комнаты
+     не пересвечиваются при высокой автоэкспозиции;
+   - мягко сжимают sky-miss засветку (`PreserveGtxSpecularGlare`), убирая «пластиковый» вид
+     и сохраняя живые блики и лучи света;
+   - `apps/larp/build.rs` проверяет хэш содержимого (`.vodka-stamps/`), поэтому распаковка
+     ZIP поверх старой сборки всегда гарантированно пересобирает `.dxil`.
 5. Авто-инвалидация кэша пайплайнов (`pipeline/manifest.rs`):
    при переключении режимов удалять папку `cache/` вручную не требуется.
 

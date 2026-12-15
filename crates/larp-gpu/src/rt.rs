@@ -350,14 +350,22 @@ const GTX_RT_REFLECTION_SHADERS: &[&str] = &[
     "c44697c4f620d86e", // DeferredGather_Mixed
 ];
 
-/// Reflection prepass, temporal resolve and spatial filter shaders (only
-/// skipped in `LARP_GTX_REFLECTION_MODE=off`).
-const GTX_REFLECTION_RESOLVE_SHADERS: &[&str] = &[
+/// Alpha reflection prepass and temporal resolve shaders. Skipping
+/// `GatherAlphaVBuffer` / `CS_DeferredFallbacksAlpha_SkyProbe` without also
+/// skipping these leaves raw RG ray metadata and uninitialized VRAM static on
+/// vehicle windows, mirrors, lamp shades, bottles and translucent props.
+const GTX_ALPHA_REFLECTION_RESOLVE_SHADERS: &[&str] = &[
     "34992f2b65a789a5", // TemporalResolve1_Alpha
+    "d2b169b82f67ec5b", // CS_RayPrePass_Alpha
+];
+
+/// Opaque reflection prepass, temporal resolve and spatial filter shaders
+/// (skipped in `LARP_GTX_REFLECTION_MODE=off` so `reflection_quality=low`
+/// uses clean raster reflection probes/cubemaps + water SSR).
+const GTX_REFLECTION_RESOLVE_SHADERS: &[&str] = &[
     "63381c3250b287fa", // SpatialFilter_Std
     "7168dd781ca7efb9", // CS_RayPrePass_Opaque_SSR
     "71883e40620a567a", // CS_TemporalResolve2_Opaque_FrameStatistics
-    "d2b169b82f67ec5b", // CS_RayPrePass_Alpha
     "ff6fdf23ce0b9048", // SpatialFilter
 ];
 
@@ -366,16 +374,16 @@ pub(crate) fn gtx_reflection_mode() -> GtxReflectionMode {
     *MODE.get_or_init(|| {
         let value = std::env::var("LARP_GTX_REFLECTION_MODE").unwrap_or_default();
         let mode = match value.trim().to_ascii_lowercase().as_str() {
-            "" | "ssr-only" | "ssr" => GtxReflectionMode::SsrOnly,
+            "" | "off" | "none" | "0" => GtxReflectionMode::Off,
+            "ssr-only" | "ssr" => GtxReflectionMode::SsrOnly,
             "no-sky-fallback" | "no-sky" | "sky" => GtxReflectionMode::NoSkyFallback,
-            "off" | "none" | "0" => GtxReflectionMode::Off,
             "raw" | "keep" | "1" => GtxReflectionMode::Raw,
             other => {
                 tracing::warn!(
                     value = other,
-                    "host ray tracing: invalid LARP_GTX_REFLECTION_MODE, using ssr-only"
+                    "host ray tracing: invalid LARP_GTX_REFLECTION_MODE, using off"
                 );
-                GtxReflectionMode::SsrOnly
+                GtxReflectionMode::Off
             }
         };
         tracing::info!(?mode, "host ray tracing: GTX indoor reflection mitigation mode");
@@ -388,11 +396,14 @@ fn gtx_skips_shader_for(mode: GtxReflectionMode, hash: &str) -> bool {
         GtxReflectionMode::Raw => false,
         GtxReflectionMode::NoSkyFallback => GTX_SKY_FALLBACK_SHADERS.contains(&hash),
         GtxReflectionMode::SsrOnly => {
-            GTX_SKY_FALLBACK_SHADERS.contains(&hash) || GTX_RT_REFLECTION_SHADERS.contains(&hash)
+            GTX_SKY_FALLBACK_SHADERS.contains(&hash)
+                || GTX_RT_REFLECTION_SHADERS.contains(&hash)
+                || GTX_ALPHA_REFLECTION_RESOLVE_SHADERS.contains(&hash)
         }
         GtxReflectionMode::Off => {
             GTX_SKY_FALLBACK_SHADERS.contains(&hash)
                 || GTX_RT_REFLECTION_SHADERS.contains(&hash)
+                || GTX_ALPHA_REFLECTION_RESOLVE_SHADERS.contains(&hash)
                 || GTX_REFLECTION_RESOLVE_SHADERS.contains(&hash)
         }
     }
