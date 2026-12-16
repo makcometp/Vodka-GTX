@@ -1,0 +1,237 @@
+diff --git a/run-vodka-gtx.bat b/run-vodka-gtx.bat
+index 960259a..9a3ca0e 100644
+--- a/run-vodka-gtx.bat
++++ b/run-vodka-gtx.bat
+@@ -1,20 +1,18 @@
+ @echo off
+ setlocal
++cd /d "%~dp0"
++
+ set LARP_RT=gtx-miss
+ set LARP_GTX_REFLECTION_MODE=off
+ set LARP_GTX_VEHICLE_OPT=1
+-set LARP_GTX_AMBIENT_FLOOR=0.085
+-set LARP_GTX_SKY_BOUNCE=0.560
+-set LARP_GTX_SHADOW_GAMMA=1.280
+-set LARP_GTX_BOUNCE_WARMTH=0.420
+ set RUST_LOG=info,larp_gpu::rt=debug,larp_gpu::shader_replace=info
+ 
+-if not exist "vodka.exe" (
+-    echo [ERROR] Put run-vodka-gtx.bat next to vodka.exe inside dist\vodka-win64
++if not exist "vodka-launcher.exe" (
++    echo [ERROR] Put run-vodka-gtx.bat next to vodka-launcher.exe inside dist\vodka-win64
+     pause
+     exit /b 1
+ )
+ 
+-echo Launching VODKA with LARP_RT=%LARP_RT% ...
+-vodka.exe %*
+-endlocal
+\ No newline at end of file
++echo Launching VODKA Launcher with GTX compatibility settings...
++start "" "%~dp0vodka-launcher.exe" %*
++endlocal
+diff --git a/shaders/replace/gtx/2dc364df5d3278b8.compute.hlsl b/shaders/replace/gtx/2dc364df5d3278b8.compute.hlsl
+index 261f379..4a08f43 100644
+--- a/shaders/replace/gtx/2dc364df5d3278b8.compute.hlsl
++++ b/shaders/replace/gtx/2dc364df5d3278b8.compute.hlsl
+@@ -599,16 +599,21 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+     }
+ 
+     float bentDotN = saturate(1.17647052f * dot(shDir * bentLen, N));
+-    // Exposure-aware indoor lift AFTER * hfTint and BEFORE * expCur.y (no closed-room blowout).
+-    float3 diffExposed = max(diffIrr * hfTint, 0.0f);
+-    float3 gtxSkyTint = max(asfloat(envBuf.Load3(envBias + 1276u)), 0.0f);
+-    float  gtxSkyLum  = max(dot(gtxSkyTint, float3(0.2126f, 0.7152f, 0.0722f)), 1e-4f);
+-    float3 gtxSkyNorm = clamp(gtxSkyTint / gtxSkyLum, float3(0.60f, 0.60f, 0.60f), float3(1.30f, 1.30f, 1.30f));
+-    float  gtxIndoorScale = lerp(1.00f, 0.45f, saturate((expCur.x - 2.0f) * 0.16666667f));
+-    float3 gtxBounce    = EvalGtxIndirectBounce(N, gtxSkyNorm * (0.92f * gtxIndoorScale), gtxSkyNorm * (0.58f * gtxIndoorScale), aoFinal);
+-    diffExposed = LiftCrushedShadowLinear(diffExposed, gtxBounce);
+-
+-    float3 diffFinal = diffExposed * expCur.y;
++    // Pre-exposed shadow lift AFTER * hfTint * expCur.y: fixes outdoor pitch-black shadows
++    // (where daytime expCur.y ~ 0.02 crushed the old lift to 0) without touching direct sunlight,
++    // distant sky GI, or auto-exposure. Damped cleanly indoors/at night via expCur.y and hfRoofMask.
++    float3 diffPreExp  = max(diffIrr * hfTint, 0.0f) * expCur.y;
++    float3 gtxSkyTint  = max(asfloat(envBuf.Load3(envBias + 1276u)), 0.0f);
++    float  gtxSkyLum   = max(dot(gtxSkyTint, float3(0.2126f, 0.7152f, 0.0722f)), 1e-4f);
++    float3 gtxSkyNorm  = clamp(gtxSkyTint / gtxSkyLum, float3(0.70f, 0.70f, 0.70f), float3(1.30f, 1.30f, 1.30f));
++    float  hfRoofMask  = saturate(tMask * (1.0f - tHeight));
++    float  dayOutdoor  = saturate(1.0f - (expCur.y - 0.15f) * 1.10f);
++    float  gtxSkyScale = lerp(0.28f, 1.00f, dayOutdoor) * lerp(1.00f, 0.35f, hfRoofMask);
++    float  gtxGndScale = lerp(0.32f, 1.00f, dayOutdoor) * lerp(1.00f, 0.45f, hfRoofMask);
++    float3 gtxRoofTint = lerp(1.0f, hfTint, 0.45f);
++    float3 gtxBounce   = EvalGtxIndirectBounce(N, gtxSkyNorm * gtxSkyScale * gtxRoofTint, gtxSkyNorm * gtxGndScale, aoFinal);
++
++    float3 diffFinal = LiftCrushedShadowLinear(diffPreExp, gtxBounce);
+     if (packFlag != 0u)
+     {
+         RWTexture2D<float4> outDiffP = uavTab1_480;
+@@ -724,12 +729,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+             float aoScale = exp2(log2(max(saturate(bentDotN), 1e-4f)) * aoExp);
+             if (sp == 0u)
+             {
+-                outSpec1Tex[pix] = float4(EvalGtxProbeSpecular(specRGB, diffFinal, aoScale, bentDotN, aoFinal, expCur.y, false), 0.0f);
++                outSpec1Tex[pix] = float4(EvalGtxProbeSpecular(specRGB, diffFinal, aoScale, bentDotN, aoFinal, noProbeFound, false), 0.0f);
+             }
+             else
+             {
+                 RWTexture2D<float4> outSpec2Tex = uavTab1_416;
+-                outSpec2Tex[pix] = float4(EvalGtxProbeSpecular(specRGB, diffFinal, aoScale, bentDotN, aoFinal, expCur.y, true), 0.0f);
++                outSpec2Tex[pix] = float4(EvalGtxProbeSpecular(specRGB, diffFinal, aoScale, bentDotN, aoFinal, noProbeFound, true), 0.0f);
+             }
+         }
+     }
+diff --git a/shaders/replace/gtx/940c2635dc1312f4.compute.hlsl b/shaders/replace/gtx/940c2635dc1312f4.compute.hlsl
+index 77e0286..048634f 100644
+--- a/shaders/replace/gtx/940c2635dc1312f4.compute.hlsl
++++ b/shaders/replace/gtx/940c2635dc1312f4.compute.hlsl
+@@ -682,7 +682,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+         float3 transIrr = (transWSum > 0.0f) ? (transAcc / transWSum) : transFb;
+         diffIrr = max(diffIrr, 0.0f);
+         float3 transRaw     = max(transIrr * transTint, 0.0f) * expCur.x;
+-        float  transCeiling = max(dot(diffIrr, float3(0.2126f, 0.7152f, 0.0722f)), GTX_AMBIENT_FLOOR) * 0.25f;
++        float  transCeiling = max(dot(diffIrr, float3(0.2126f, 0.7152f, 0.0722f)), GTX_AMBIENT_FLOOR * expCur.x) * 0.25f;
+         float  transPeak    = max(transRaw.x, max(transRaw.y, transRaw.z));
+         float3 transContrib = transRaw / (1.0f + transPeak / max(transCeiling, 1e-4f));
+         diffIrr += transContrib;
+@@ -733,15 +733,21 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+     }
+ 
+     float bentDotN = saturate(1.17647052f * dot(shDir * bentLen, N));
+-    float3 diffExposed = max(diffIrr * hfTint, 0.0f);
+-    float3 gtxSkyTint = max(asfloat(envBuf.Load3(envBias + 1276u)), 0.0f);
+-    float  gtxSkyLum  = max(dot(gtxSkyTint, float3(0.2126f, 0.7152f, 0.0722f)), 1e-4f);
+-    float3 gtxSkyNorm = clamp(gtxSkyTint / gtxSkyLum, float3(0.60f, 0.60f, 0.60f), float3(1.30f, 1.30f, 1.30f));
+-    float  gtxIndoorScale = lerp(1.00f, 0.45f, saturate((expCur.x - 2.0f) * 0.16666667f));
+-    float3 gtxBounce    = EvalGtxIndirectBounce(N, gtxSkyNorm * (0.92f * gtxIndoorScale), gtxSkyNorm * (0.58f * gtxIndoorScale), aoFinal);
+-    diffExposed = LiftCrushedShadowLinear(diffExposed, gtxBounce);
+-
+-    float3 diffFinal = diffExposed * expCur.y;
++    // Pre-exposed shadow lift AFTER * hfTint * expCur.y: fixes outdoor pitch-black shadows
++    // (where daytime expCur.y ~ 0.02 crushed the old lift to 0) without touching direct sunlight,
++    // distant sky GI, or auto-exposure. Damped cleanly indoors/at night via expCur.y and hfRoofMask.
++    float3 diffPreExp  = max(diffIrr * hfTint, 0.0f) * expCur.y;
++    float3 gtxSkyTint  = max(asfloat(envBuf.Load3(envBias + 1276u)), 0.0f);
++    float  gtxSkyLum   = max(dot(gtxSkyTint, float3(0.2126f, 0.7152f, 0.0722f)), 1e-4f);
++    float3 gtxSkyNorm  = clamp(gtxSkyTint / gtxSkyLum, float3(0.70f, 0.70f, 0.70f), float3(1.30f, 1.30f, 1.30f));
++    float  hfRoofMask  = saturate(tMask * (1.0f - tHeight));
++    float  dayOutdoor  = saturate(1.0f - (expCur.y - 0.15f) * 1.10f);
++    float  gtxSkyScale = lerp(0.28f, 1.00f, dayOutdoor) * lerp(1.00f, 0.35f, hfRoofMask);
++    float  gtxGndScale = lerp(0.32f, 1.00f, dayOutdoor) * lerp(1.00f, 0.45f, hfRoofMask);
++    float3 gtxRoofTint = lerp(1.0f, hfTint, 0.45f);
++    float3 gtxBounce   = EvalGtxIndirectBounce(N, gtxSkyNorm * gtxSkyScale * gtxRoofTint, gtxSkyNorm * gtxGndScale, aoFinal);
++
++    float3 diffFinal = LiftCrushedShadowLinear(diffPreExp, gtxBounce);
+     if (packFlag != 0u)
+     {
+         RWTexture2D<float4> outDiffP = uavTab1_480;
+@@ -860,12 +866,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+             float aoScale = exp2(log2(max(saturate(bentDotN), 1e-4f)) * aoExp);
+             if (sp == 0u)
+             {
+-                outSpec1Tex[pix] = float4(EvalGtxProbeSpecular(specRGB, diffFinal, aoScale, bentDotN, aoFinal, expCur.y, false), 0.0f);
++                outSpec1Tex[pix] = float4(EvalGtxProbeSpecular(specRGB, diffFinal, aoScale, bentDotN, aoFinal, noProbeFound, false), 0.0f);
+             }
+             else
+             {
+                 RWTexture2D<float4> outSpec2Tex = uavTab1_416;
+-                outSpec2Tex[pix] = float4(EvalGtxProbeSpecular(specRGB, diffFinal, aoScale, bentDotN, aoFinal, expCur.y, true), 0.0f);
++                outSpec2Tex[pix] = float4(EvalGtxProbeSpecular(specRGB, diffFinal, aoScale, bentDotN, aoFinal, noProbeFound, true), 0.0f);
+             }
+         }
+     }
+diff --git a/shaders/replace/gtx_ambient_fallback.hlsli b/shaders/replace/gtx_ambient_fallback.hlsli
+index 4a711f4..687ef6b 100644
+--- a/shaders/replace/gtx_ambient_fallback.hlsli
++++ b/shaders/replace/gtx_ambient_fallback.hlsli
+@@ -1,24 +1,31 @@
+ #ifndef VODKA_GTX_AMBIENT_FALLBACK_HLSLI
+ #define VODKA_GTX_AMBIENT_FALLBACK_HLSLI
+ 
+-// Calibrated for VODKA GTX Fix (v0.7.5 + Vodka-GTX exposure-aware indoor GI + eye/SSS specular clamp).
+-// Applied AFTER heightfield roof/canopy tinting (hfTint) and BEFORE * expCur.y so closed
+-// rooms never blow out under auto-exposure and outdoor overhangs/vehicles stay detailed.
+-static const float GTX_AMBIENT_FLOOR     = 0.085;
+-static const float GTX_SKY_BOUNCE        = 0.560;
+-static const float GTX_SHADOW_GAMMA      = 1.280;
+-static const float GTX_CONTACT_DARKENING = 0.280;
+-static const float GTX_HIGHLIGHT_PROTECT = 0.860;
+-static const float GTX_SPEC_GLARE_BOOST  = 0.480;
+-static const float GTX_SPEC_GLARE_FLOOR  = 0.015;
+-static const float3 GTX_BOUNCE_TINT      = float3(1.176, 1.034, 0.849);
++// Calibrated for VODKA GTX — Original Vodka-GTX Lighting & Depth + Normal PS5 Shadows (v4).
++// Applied in pre-exposed space (AFTER * hfTint * expCur.y) so outdoor sun shadows are not
++// crushed to pitch black by small daytime expCur.y (~0.02), while keeping sunlit surfaces,
++// direct lighting, reflections, and auto-exposure 100% identical to original Vodka-GTX.
++
++static const float GTX_AMBIENT_FLOOR     = 0.022;
++static const float GTX_SKY_BOUNCE        = 0.105;
++static const float GTX_GROUND_BOUNCE     = 0.055;
++static const float GTX_SHADOW_GAMMA      = 1.250;
++static const float GTX_CONTACT_DARKENING = 0.720;
++static const float GTX_HIGHLIGHT_PROTECT = 0.240;
++static const float GTX_SPEC_GLARE_BOOST  = 0.420;
++static const float GTX_SPEC_GLARE_FLOOR  = 0.006;
++
++static const float3 GTX_SKY_TINT         = float3(0.84, 0.95, 1.16);
++static const float3 GTX_BOUNCE_TINT      = float3(1.12, 1.02, 0.88);
+ 
+ float3 EvalGtxIndirectBounce(float3 worldNormal, float3 skyColor, float3 groundColor, float ssao) {
+     float up = saturate(worldNormal.z * 0.5f + 0.5f);
+-    float3 hemi = lerp(groundColor * 0.55f, skyColor, pow(max(up, 1e-4f), 1.0f / max(GTX_SHADOW_GAMMA, 0.25f)));
+-    float aoTerm = lerp(1.0f, saturate(ssao), GTX_CONTACT_DARKENING);
+-    float3 bounced = hemi * GTX_SKY_BOUNCE * GTX_BOUNCE_TINT;
+-    return max(bounced, skyColor * GTX_AMBIENT_FLOOR * GTX_BOUNCE_TINT) * aoTerm;
++    float3 skyFill    = skyColor * GTX_SKY_BOUNCE * GTX_SKY_TINT;
++    float3 groundFill = groundColor * GTX_GROUND_BOUNCE * GTX_BOUNCE_TINT;
++    float3 hemi       = lerp(groundFill, skyFill, pow(max(up, 1e-4f), 1.0f / max(GTX_SHADOW_GAMMA, 0.25f)));
++    float  aoTerm     = lerp(1.0f, saturate(ssao), GTX_CONTACT_DARKENING);
++    float3 floorFill  = skyColor * GTX_AMBIENT_FLOOR * lerp(GTX_BOUNCE_TINT, GTX_SKY_TINT, up);
++    return max(hemi, floorFill) * aoTerm;
+ }
+ 
+ float EvalGtxShadowVisibility(float3 worldNormal, float3 toSunDir, float cascadeShadow) {
+@@ -28,22 +35,22 @@ float EvalGtxShadowVisibility(float3 worldNormal, float3 toSunDir, float cascade
+     return saturate(min(cascadeShadow, softFactor));
+ }
+ 
+-float3 LiftCrushedShadowLinear(float3 linearRgb, float3 bounceEstimate) {
+-    float3 safeRgb = max(linearRgb, 0.0f);
++float3 LiftCrushedShadowLinear(float3 preExposedRgb, float3 bounceEstimate) {
++    float3 safeRgb = max(preExposedRgb, 0.0f);
+     float luma = dot(safeRgb, float3(0.2126f, 0.7152f, 0.0722f));
+     float shadowRatio = saturate(1.0f - luma / max(GTX_HIGHLIGHT_PROTECT, 0.05f));
+     float shadowWeight = shadowRatio * shadowRatio;
+     return safeRgb + bounceEstimate * shadowWeight;
+ }
+ 
+-// Exposure-aware specular glare & eye/SSS socket clamp (Vodka-GTX PreserveGtxSpecularGlare + socket AO).
++// Exposure-invariant probe specular clamp (both specRgb and diffFinal are in pre-exposed space).
+ float3 EvalGtxProbeSpecular(
+     float3 specRgb,
+     float3 diffFinal,
+     float aoScale,
+     float bentDotN,
+     float aoFinal,
+-    float expInv,
++    bool noProbeFound,
+     bool isSecondaryLobe)
+ {
+     float3 safeSpec = max(specRgb, 0.0f);
+@@ -53,13 +60,13 @@ float3 EvalGtxProbeSpecular(
+     }
+     float lumaDiff = dot(max(diffFinal, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
+     float aoTerm = lerp(1.0f, saturate(aoFinal), GTX_CONTACT_DARKENING);
+-    float occ = saturate(aoScale) * aoTerm;
++    float occ = saturate(aoScale) * aoTerm * (noProbeFound ? 0.20f : 1.0f);
+     if (isSecondaryLobe) {
+         float socketOcc = saturate(bentDotN) * saturate(aoFinal);
+         occ *= lerp(0.18f, 0.65f, socketOcc);
+     }
+     float lobeScale = isSecondaryLobe ? 0.58f : 1.0f;
+-    float ceiling = max(lumaDiff * GTX_SPEC_GLARE_BOOST * lobeScale, GTX_SPEC_GLARE_FLOOR * expInv * lobeScale) * aoTerm;
++    float ceiling = max(lumaDiff * GTX_SPEC_GLARE_BOOST * lobeScale, GTX_SPEC_GLARE_FLOOR * lobeScale) * aoTerm;
+     return (safeSpec / (1.0f + specPeak / max(ceiling, 1e-6f))) * occ;
+ }
+ 

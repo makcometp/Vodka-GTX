@@ -682,7 +682,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float3 transIrr = (transWSum > 0.0f) ? (transAcc / transWSum) : transFb;
         diffIrr = max(diffIrr, 0.0f);
         float3 transRaw     = max(transIrr * transTint, 0.0f) * expCur.x;
-        float  transCeiling = max(dot(diffIrr, float3(0.2126f, 0.7152f, 0.0722f)), GTX_AMBIENT_FLOOR) * 0.25f;
+        float  transCeiling = max(dot(diffIrr, float3(0.2126f, 0.7152f, 0.0722f)), GTX_AMBIENT_FLOOR * expCur.x) * 0.25f;
         float  transPeak    = max(transRaw.x, max(transRaw.y, transRaw.z));
         float3 transContrib = transRaw / (1.0f + transPeak / max(transCeiling, 1e-4f));
         diffIrr += transContrib;
@@ -733,15 +733,21 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     }
 
     float bentDotN = saturate(1.17647052f * dot(shDir * bentLen, N));
-    float3 diffExposed = max(diffIrr * hfTint, 0.0f);
-    float3 gtxSkyTint = max(asfloat(envBuf.Load3(envBias + 1276u)), 0.0f);
-    float  gtxSkyLum  = max(dot(gtxSkyTint, float3(0.2126f, 0.7152f, 0.0722f)), 1e-4f);
-    float3 gtxSkyNorm = clamp(gtxSkyTint / gtxSkyLum, float3(0.60f, 0.60f, 0.60f), float3(1.30f, 1.30f, 1.30f));
-    float  gtxIndoorScale = lerp(1.00f, 0.45f, saturate((expCur.x - 2.0f) * 0.16666667f));
-    float3 gtxBounce    = EvalGtxIndirectBounce(N, gtxSkyNorm * (0.92f * gtxIndoorScale), gtxSkyNorm * (0.58f * gtxIndoorScale), aoFinal);
-    diffExposed = LiftCrushedShadowLinear(diffExposed, gtxBounce);
+    // Pre-exposed shadow lift AFTER * hfTint * expCur.y: fixes outdoor pitch-black shadows
+    // (where daytime expCur.y ~ 0.02 crushed the old lift to 0) without touching direct sunlight,
+    // distant sky GI, or auto-exposure. Damped cleanly indoors/at night via expCur.y and hfRoofMask.
+    float3 diffPreExp  = max(diffIrr * hfTint, 0.0f) * expCur.y;
+    float3 gtxSkyTint  = max(asfloat(envBuf.Load3(envBias + 1276u)), 0.0f);
+    float  gtxSkyLum   = max(dot(gtxSkyTint, float3(0.2126f, 0.7152f, 0.0722f)), 1e-4f);
+    float3 gtxSkyNorm  = clamp(gtxSkyTint / gtxSkyLum, float3(0.70f, 0.70f, 0.70f), float3(1.30f, 1.30f, 1.30f));
+    float  hfRoofMask  = saturate(tMask * (1.0f - tHeight));
+    float  dayOutdoor  = saturate(1.0f - (expCur.y - 0.15f) * 1.10f);
+    float  gtxSkyScale = lerp(0.28f, 1.00f, dayOutdoor) * lerp(1.00f, 0.35f, hfRoofMask);
+    float  gtxGndScale = lerp(0.32f, 1.00f, dayOutdoor) * lerp(1.00f, 0.45f, hfRoofMask);
+    float3 gtxRoofTint = lerp(1.0f, hfTint, 0.45f);
+    float3 gtxBounce   = EvalGtxIndirectBounce(N, gtxSkyNorm * gtxSkyScale * gtxRoofTint, gtxSkyNorm * gtxGndScale, aoFinal);
 
-    float3 diffFinal = diffExposed * expCur.y;
+    float3 diffFinal = LiftCrushedShadowLinear(diffPreExp, gtxBounce);
     if (packFlag != 0u)
     {
         RWTexture2D<float4> outDiffP = uavTab1_480;
@@ -860,12 +866,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float aoScale = exp2(log2(max(saturate(bentDotN), 1e-4f)) * aoExp);
             if (sp == 0u)
             {
-                outSpec1Tex[pix] = float4(EvalGtxProbeSpecular(specRGB, diffFinal, aoScale, bentDotN, aoFinal, expCur.y, false), 0.0f);
+                outSpec1Tex[pix] = float4(EvalGtxProbeSpecular(specRGB, diffFinal, aoScale, bentDotN, aoFinal, noProbeFound, false), 0.0f);
             }
             else
             {
                 RWTexture2D<float4> outSpec2Tex = uavTab1_416;
-                outSpec2Tex[pix] = float4(EvalGtxProbeSpecular(specRGB, diffFinal, aoScale, bentDotN, aoFinal, expCur.y, true), 0.0f);
+                outSpec2Tex[pix] = float4(EvalGtxProbeSpecular(specRGB, diffFinal, aoScale, bentDotN, aoFinal, noProbeFound, true), 0.0f);
             }
         }
     }
