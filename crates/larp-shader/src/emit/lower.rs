@@ -3121,6 +3121,19 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the host supports D3D12_RAYTRACING_TIER_1_1 (inline RayQuery).
+static HOST_RT_TIER_1_1: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host has DXR 1.1 (RayQuery). Set from host device init.
+pub fn set_host_rt_tier_1_1(on: bool) {
+    HOST_RT_TIER_1_1.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host supports D3D12_RAYTRACING_TIER_1_1.
+pub fn host_rt_tier_1_1() -> bool {
+    HOST_RT_TIER_1_1.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: whether user-data rows add the host's zero

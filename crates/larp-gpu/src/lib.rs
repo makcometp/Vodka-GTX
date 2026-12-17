@@ -145,6 +145,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use draw::world_drawn_for;
 pub use host::{
     alt_enter, ask_display_mode, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
     on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
@@ -217,30 +218,6 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
-
-/// Returns true when the host GPU lacks DXR Tier 1.1 and the GTX miss fallback
-/// is active, so RT shadows default to raster cascades.
-pub fn use_raster_shadows() -> bool {
-    rt::effective_mode() == rt::RtMode::GtxMiss
-}
-
-/// Returns true when GTX indoor reflection mitigation should switch reflections
-/// to raster probes + water SSR instead of broken DXR fallback shaders.
-pub fn use_raster_reflections() -> bool {
-    rt::effective_mode() == rt::RtMode::GtxMiss
-        && rt::gtx_reflection_mode() != rt::GtxReflectionMode::Raw
-}
-
-/// Returns true when the GTX miss fallback is active.
-pub fn use_raster_shadows_and_reflections() -> bool {
-    use_raster_shadows()
-}
-
-/// Returns true on non-DXR 1.1 GPUs when automatic GTX high-poly vehicle &
-/// tessellation optimizations are active (opt-out with LARP_GTX_VEHICLE_OPT=0).
-pub fn use_gtx_vehicle_optimizations() -> bool {
-    rt::gtx_vehicle_opt_enabled()
-}
 
 fn enabled_by_default(name: &str) -> bool {
     !std::env::var(name).is_ok_and(|value| {

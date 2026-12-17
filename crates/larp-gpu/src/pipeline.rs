@@ -1029,21 +1029,12 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
-    if shaders.iter().any(|shader| shader.cull) {
+    if hashes.is_empty() || shaders.iter().any(|shader| shader.cull) {
         return None;
-    }
-    if !hashes.is_empty() {
-        if let Some(found) = shaders
-            .iter()
-            .find(|shader| hashes.contains(&shader.hash))
-            .map(|shader| shader.hash.as_str())
-        {
-            return Some(found);
-        }
     }
     shaders
         .iter()
-        .find(|shader| shader.stage == "compute" && crate::rt::gtx_skips_shader(&shader.hash))
+        .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
 }
 
@@ -1133,7 +1124,7 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline: created");
     let host = make::Pending::new(shaders.clone(), graphics);
-    let builder = !crate::rt::soft_bvh() && of_builder(&shaders);
+    let builder = of_builder(&shaders);
     // The structure builder's are never made; every other is queued for
     // the workers now, and listed for the next start.
     let host = if builder || shaders.is_empty() {

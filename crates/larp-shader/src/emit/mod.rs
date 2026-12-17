@@ -135,7 +135,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{
     host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia,
-    set_host_nvidia, promote_bindings_enabled, root_budget_guard, with_promote_cbvs_disabled,
+    set_host_nvidia, host_rt_tier_1_1, set_host_rt_tier_1_1, promote_bindings_enabled, root_budget_guard, with_promote_cbvs_disabled,
 };
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
 pub use lower::{host_is_rdna2, set_host_rdna2};
@@ -160,32 +160,6 @@ pub use interphigh::{
     InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary,
 };
 pub use shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, mesh_report_cell, mesh_report_slot};
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
-pub enum RtFallback {
-    Hardware = 0,
-    Miss = 1,
-    SoftBvh = 2,
-}
-
-static RT_FALLBACK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-pub fn set_rt_fallback(mode: RtFallback) {
-    RT_FALLBACK.store(mode as u8, std::sync::atomic::Ordering::Release);
-}
-
-pub fn rt_fallback() -> RtFallback {
-    match RT_FALLBACK.load(std::sync::atomic::Ordering::Acquire) {
-        1 => RtFallback::Miss,
-        2 => RtFallback::SoftBvh,
-        _ => match std::env::var("LARP_RT").ok().as_deref().map(str::trim) {
-            Some("gtx-miss" | "miss") => RtFallback::Miss,
-            Some("soft-bvh" | "software") => RtFallback::SoftBvh,
-            _ => RtFallback::Hardware,
-        },
-    }
-}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -664,14 +638,15 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     // `translate_plain`).
     postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
-    // Host ray queries in place of listed structure walks ([`sites`]); skipped in SoftBvh
-    // so `emit/intersect.rs` lowers the console BVH walk directly to compute DXIL.
-    if rt_fallback() != RtFallback::SoftBvh {
-        if let Some(q) = sites::substituted(&c, &native, &p) {
-            match translate_built(&c, &native, &q) {
-                Ok(shader) => return Ok(shader),
-                Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
-            }
+    // Host ray queries in place of listed structure walks ([`sites`]); as before if that
+    // form does not translate. Skip DXR 1.1 RayQuery substitution when the host lacks tier 1.1
+    // (GTX 16xx will use the sw-rt replacements instead).
+    if lower::host_rt_tier_1_1()
+        && let Some(q) = sites::substituted(&c, &native, &p)
+    {
+        match translate_built(&c, &native, &q) {
+            Ok(shader) => return Ok(shader),
+            Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
         }
     }
     translate_built(&c, &native, &p)

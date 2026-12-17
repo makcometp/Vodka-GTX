@@ -310,8 +310,6 @@ fn build() -> &'static [u8; 32] {
         // host's own regions, `descriptor/host.rs`): a translation cached
         // with another clamp must not be served.
         crate::descriptor::host::probe_view_limit();
-        crate::rt::sync_shader_fallback();
-        hash.update(&[larp_shader::emit::rt_fallback() as u8]);
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
@@ -324,6 +322,9 @@ fn build() -> &'static [u8; 32] {
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        // Separate cache keys for hosts with / without DXR 1.1 (RayQuery) so
+        // GTX 16xx software-BVH shaders do not mix with RTX hardware ones.
+        hash.update(&[u8::from(larp_shader::emit::host_rt_tier_1_1())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

@@ -392,9 +392,10 @@ pub(crate) fn needs_shadow_od(vendor: u32, wine: bool, name: &str, umd: impl FnO
 
 struct Replacements {
     files: HashMap<ReplacementKey, File>,
-    gtx_files: HashMap<ReplacementKey, File>,
     // The folder opens before adapter selection. Only the affected host reads this file.
     shadow_od: OnceLock<Option<File>>,
+    /// Cached software-RayQuery replacements (sw-rt/) for hosts without DXR 1.1.
+    sw_rt: std::sync::Mutex<HashMap<ReplacementKey, File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -432,7 +433,7 @@ struct Interface {
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let key = (ReplacementHash::parse(hash)?, stage);
-    files().active_for(key, crate::host::shadow_od(), crate::rt::effective_mode())
+    files().active(key, crate::host::shadow_od())
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -465,7 +466,7 @@ fn files() -> &'static Replacements {
 /// and `.interface`), for the pipeline warm manifest (`pipeline::manifest`).
 pub(crate) fn identity() -> [u8; 32] {
     match FOLDER.get() {
-        Some(Ok(files)) => files.identity_for(crate::host::shadow_od(), crate::rt::effective_mode()),
+        Some(Ok(files)) => files.identity(crate::host::shadow_od()),
         _ => *blake3::hash(b"no shader replacements").as_bytes(),
     }
 }
@@ -477,33 +478,7 @@ impl Replacements {
 
     /// All lookups (including untranslated programs) and the warm manifest
     /// must agree. A missing or refused sidecar never falls back to -O3.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
-        self.active_for(key, use_od, crate::rt::RtMode::Hardware)
-    }
-
-    fn active_for(&self, key: ReplacementKey, use_od: bool, rt_mode: crate::rt::RtMode) -> Option<&File> {
-        if rt_mode == crate::rt::RtMode::GtxMiss
-            && crate::rt::gtx_clamp_gi_probes()
-            && let Some(gtx) = self.gtx_files.get(&key)
-        {
-            if gtx.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
-                return None;
-            }
-            if key == FACE_RIG && !face_rig_supported(
-                larp_shader::emit::host_is_amd(),
-                crate::host::on_wine(),
-                larp_shader::emit::host_max_wave(),
-                larp_shader::emit::view_heap_limit(),
-                larp_shader::emit::heap_view_slot(),
-            ) {
-                return None;
-            }
-            if !gtx.views.is_empty() || gtx.heap {
-                return None;
-            }
-            return Some(gtx);
-        }
         let base = self.files.get(&key)?;
         if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
             return None;
@@ -517,8 +492,33 @@ impl Replacements {
         ) {
             return None;
         }
-        if (!base.views.is_empty() || base.heap) && rt_mode != crate::rt::RtMode::Hardware {
-            return None;
+        // On hosts without DXR 1.1 prefer the software-RayQuery binary from sw-rt/
+        // when the shader declares RTAS views.
+        if !crate::rt::tier_1_1() && (base.heap || !base.views.is_empty()) {
+            if let Some(parent) = base.path.parent() {
+                let path = parent.join("sw-rt").join(base.path.file_name().unwrap_or_default());
+                if path.is_file() {
+                    let mut cache = self.sw_rt.lock().unwrap();
+                    if !cache.contains_key(&key) {
+                        match load(&path) {
+                            Ok((_, mut sw)) => {
+                                sw.views.clone_from(&base.views);
+                                sw.interface.clone_from(&base.interface);
+                                sw.heap = base.heap;
+                                tracing::info!(file = %path.display(), "SW-RT: using software RayQuery replacement");
+                                cache.insert(key, sw);
+                            }
+                            Err(e) => {
+                                tracing::warn!(file = %path.display(), %e, "SW-RT: failed to load software replacement");
+                            }
+                        }
+                    }
+                    if let Some(sw) = cache.get(&key) {
+                        // Entries stay in the process-lifetime FOLDER map; extend the borrow.
+                        return Some(unsafe { &*(sw as *const File) });
+                    }
+                }
+            }
         }
         if !self.needs_sidecar(key, use_od) {
             return Some(base);
@@ -544,35 +544,16 @@ impl Replacements {
             .as_ref()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     fn identity(&self, use_od: bool) -> [u8; 32] {
-        self.identity_for(use_od, crate::rt::RtMode::Hardware)
-    }
-
-    fn identity_for(&self, use_od: bool, rt_mode: crate::rt::RtMode) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
-        let effective_od = use_od && rt_mode == crate::rt::RtMode::Hardware;
-        if rt_mode != crate::rt::RtMode::Hardware {
-            hash.update(b"gtx-rt-mode");
-            hash.update(&[
-                match rt_mode {
-                    crate::rt::RtMode::Hardware => 0,
-                    crate::rt::RtMode::EmptyTlas => 1,
-                    crate::rt::RtMode::GtxMiss => 2,
-                    crate::rt::RtMode::SoftBvh => 3,
-                },
-                u8::from(crate::rt::gtx_clamp_gi_probes()),
-            ]);
-        }
+        // Keep SW-RT (GTX) and hardware RayQuery caches distinct.
+        hash.update(&[u8::from(crate::rt::tier_1_1())]);
         // A replacement for another adapter must not change even the file
         // count. A missing required sidecar still needs its refusal marker.
-        let mut keys: Vec<ReplacementKey> = self.files.keys().chain(self.gtx_files.keys()).copied().collect();
-        keys.sort_unstable_by_key(|k| (k.0.0, k.1));
-        keys.dedup();
-        let mut selected = Vec::with_capacity(keys.len());
-        for key in keys {
-            let file = self.active_for(key, effective_od, rt_mode);
-            let guarded = self.needs_sidecar(key, effective_od);
+        let mut selected = Vec::with_capacity(self.files.len());
+        for &key in self.files.keys() {
+            let file = self.active(key, use_od);
+            let guarded = self.needs_sidecar(key, use_od);
             if file.is_some() || guarded {
                 selected.push((key, file, guarded));
             }
@@ -674,26 +655,6 @@ fn retired(name: &str) -> bool {
 }
 
 fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
-    let files = read_dir(dir, bundled, false)?;
-    let gtx_dir = dir.join("gtx");
-    let gtx_files = if gtx_dir.is_dir() {
-        match read_dir(&gtx_dir, bundled, true) {
-            Ok(map) => {
-                tracing::info!(folder = %gtx_dir.display(), usable = map.len(), "shader replacements: GTX sidecar folder read");
-                map
-            }
-            Err(e) => {
-                tracing::warn!(folder = %gtx_dir.display(), "GTX shader sidecar skipped: {e}");
-                HashMap::new()
-            }
-        }
-    } else {
-        HashMap::new()
-    };
-    Ok(Replacements { files, gtx_files, shadow_od: OnceLock::new() })
-}
-
-fn read_dir(dir: &Path, bundled: bool, skip_views: bool) -> Result<HashMap<ReplacementKey, File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
@@ -731,9 +692,6 @@ fn read_dir(dir: &Path, bundled: bool, skip_views: bool) -> Result<HashMap<Repla
         }
     }
     for path in declarations {
-        if skip_views {
-            continue;
-        }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let declared = key(name, ".views").ok_or_else(|| {
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.views".to_owned()
@@ -916,7 +874,7 @@ fn read_dir(dir: &Path, bundled: bool, skip_views: bool) -> Result<HashMap<Repla
         refused,
         "shader replacements: folder read"
     );
-    Ok(files)
+    Ok(Replacements { files, shadow_od: OnceLock::new(), sw_rt: std::sync::Mutex::new(HashMap::new()) })
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -1355,7 +1313,15 @@ fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
         }
         3 => table(&host.promoted_table_srvs),
         4 => {
-            (root(&host.root_srvs) && u8::try_from(register).is_ok_and(is_rtas_slot) == b.structure())
+            // On hardware DXR 1.1 hosts, RTAS slots must be KIND_STRUCTURE.
+            // On SW-RT (GTX / tier < 1.1) the same slots are compiled as raw
+            // ByteAddressBuffer (structure() == false).
+            let expect_rtas = crate::rt::tier_1_1();
+            (root(&host.root_srvs)
+                && (!expect_rtas
+                    && u8::try_from(register).is_ok_and(is_rtas_slot)
+                    && !b.structure()
+                    || u8::try_from(register).is_ok_and(is_rtas_slot) == (b.structure() && expect_rtas)))
                 || table(&host.promoted_table_srvs)
         }
         // A typed UAV: a promoted table UAV (`.tuavs`), at its register.
@@ -1463,17 +1429,6 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
-    if (!file.views.is_empty() || file.heap)
-        && crate::rt::effective_mode() != crate::rt::RtMode::Hardware
-    {
-        tracing::debug!(
-            hash,
-            stage,
-            mode = ?crate::rt::effective_mode(),
-            "shader replacement skipped: requires DXR tier 1.1 RayQuery"
-        );
-        return None;
-    }
     let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -1682,11 +1637,6 @@ pub fn untranslated(hash: &str, stage: &str) {
 /// kind.
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
     let file = file(hash, stage)?;
-    if (!file.views.is_empty() || file.heap)
-        && crate::rt::effective_mode() != crate::rt::RtMode::Hardware
-    {
-        return None;
-    }
     let f = file.interface.as_ref()?;
     let refuse = |why: String| {
         REFUSED.fetch_add(1, Relaxed);
@@ -2065,8 +2015,8 @@ mod tests {
         let other = (ReplacementHash(42), "compute");
         let folder = |base, od: Option<u8>| Replacements {
             files: [(SHADOW, file(base)), (pixel, file(3)), (other, file(4))].into(),
-            gtx_files: std::collections::HashMap::new(),
             shadow_od: od.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
+            sw_rt: std::sync::Mutex::new(HashMap::new()),
         };
         let mut portable = folder(1, None);
         let without_face = portable.identity(false);
@@ -2226,8 +2176,8 @@ mod tests {
 
         let folder = Replacements {
             files: std::collections::HashMap::from([(promoted_key, promoted_file), (plain_key, plain_file)]),
-            gtx_files: std::collections::HashMap::new(),
             shadow_od: OnceLock::new(),
+            sw_rt: std::sync::Mutex::new(HashMap::new()),
         };
         // With promotions disabled on this thread, the promoted replacement is cleanly
         // bypassed (`None`, zero refusals) while non-promoted replacements stay active.

@@ -104,12 +104,10 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, include_dir: &Path, profile: &str, opt: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let run = Command::new(dxc)
         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"])
-        .arg("-I")
-        .arg(include_dir)
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -121,10 +119,56 @@ fn compile(dxc: &Path, from: &Path, to: &Path, include_dir: &Path, profile: &str
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+/// Path suitable for a dxc `#include "..."` on Windows and Unix.
+/// Strips the Windows `\\?\` extended prefix that `canonicalize` adds; dxc rejects it.
+fn dxc_include_path(path: &Path) -> String {
+    let mut s = path
+        .canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    // Windows extended path: \\?\C:\... or //?/C:/... after slash rewrite.
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_owned();
+    } else if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_owned();
+    }
+    s.replace('\\', "/")
+}
+
+/// Compile a software-RayQuery variant (LARP_SW_RT=1 + include of the polyfill).
+/// Uses a temporary wrapper that `#include`s the polyfill so we do not depend on
+/// dxc's force-include flag spelling (`-Fi` / `-FI` / `/Fi`), which varies by version.
+fn compile_sw(dxc: &Path, from: &Path, to: &Path, profile: &str, include_hlsli: &Path) -> Result<(), String> {
+    let part = to.with_extension("dxil.part");
+    let wrapper = to.with_extension("sw-rt.hlsl");
+    let inc_s = dxc_include_path(include_hlsli);
+    let src_s = dxc_include_path(from);
+    let body = format!(
+        "#define LARP_SW_RT 1\n#include \"{inc_s}\"\n#include \"{src_s}\"\n"
+    );
+    std::fs::write(&wrapper, body.as_bytes())
+        .map_err(|e| format!("{}: {e}", wrapper.display()))?;
+    let run = Command::new(dxc)
+        .args([
+            "-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect",
+        ])
+        .arg(&wrapper)
+        .arg("-Fo")
+        .arg(&part)
+        .output()
+        .map_err(|e| format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display()))?;
+    let _ = std::fs::remove_file(&wrapper);
+    if !run.status.success() {
+        return Err(format!("{} (sw-rt):\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
+    }
+    std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
 /// The loader checks beside the executable and two directories above it.
 /// Only the usual `target/<triple>/<profile>` layout reaches the packager's
 /// shader folder that way. Stage the same files beside other Cargo builds.
-fn stage_replacements(out: &Path, built: &[PathBuf], gtx_built: &[PathBuf]) {
+fn stage_replacements(out: &Path, built: &[PathBuf]) {
     let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     // <profile>/build/larp-<hash>/out
     let Some(bin) = cargo_out.ancestors().nth(2)
@@ -149,8 +193,19 @@ fn stage_replacements(out: &Path, built: &[PathBuf], gtx_built: &[PathBuf]) {
         if sidecar.is_file() {
             stage(&dir.join("nvidia-od"), &[sidecar]);
         }
-        if !gtx_built.is_empty() {
-            stage(&dir.join("gtx"), gtx_built);
+        // Stage software-RayQuery variants for GTX / non-tier-1.1 hosts.
+        let sw_dir = out.join("sw-rt");
+        if sw_dir.is_dir() {
+            let sw_files: Vec<PathBuf> = std::fs::read_dir(&sw_dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .collect();
+            if !sw_files.is_empty() {
+                stage(&dir.join("sw-rt"), &sw_files);
+            }
         }
     }
 }
@@ -158,7 +213,7 @@ fn stage_replacements(out: &Path, built: &[PathBuf], gtx_built: &[PathBuf]) {
 // The output directory is locked across builds. Within a build every job
 // owns a distinct destination (and staging file). Limit parallel DXC memory
 // use even on large machines, and keep cargo -j1 serial.
-fn compile_pending(jobs: Vec<(PathBuf, PathBuf, &str, &str)>, include_dir: &Path, failed: &mut Vec<String>) {
+fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<String>) {
     if jobs.is_empty() {
         return;
     }
@@ -172,7 +227,7 @@ fn compile_pending(jobs: Vec<(PathBuf, PathBuf, &str, &str)>, include_dir: &Path
     let queue = std::sync::Mutex::new(jobs.into_iter());
     let worker = || {
         std::iter::from_fn(|| queue.lock().unwrap().next())
-            .filter_map(|(from, to, profile, opt)| compile(&compiler, &from, &to, include_dir, profile, opt).err())
+            .filter_map(|(from, to, profile, opt)| compile(&compiler, from, &to, profile, opt).err())
             .collect::<Vec<_>>()
     };
     std::thread::scope(|scope| {
@@ -238,7 +293,7 @@ fn replacements() {
         }
         let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
         if !fresh(&to) {
-            jobs.push((path.clone(), to, profile, "-O3"));
+            jobs.push((path.as_path(), to, profile, "-O3"));
         }
         if name == "191ecaed66eea3b1.compute" {
             let dir = out.join("nvidia-od");
@@ -246,170 +301,55 @@ fn replacements() {
             println!("cargo:rerun-if-changed={}", dir.display());
             let od = dir.join(format!("{name}.dxil"));
             if !fresh(&od) {
-                jobs.push((path.clone(), od, profile, "-Od"));
+                jobs.push((path.as_path(), od, profile, "-Od"));
             }
         }
     }
-    let gtx_built = gtx_replacements(&sources, &out, include, &mut jobs, &mut failed);
-    compile_pending(jobs, &sources, &mut failed);
-    assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
-    stage_replacements(&out, &built, &gtx_built);
-}
+    compile_pending(jobs, &mut failed);
 
-fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
-    if std::fs::read_to_string(path).is_ok_and(|cur| cur == content) {
-        return Ok(());
-    }
-    std::fs::write(path, content).map_err(|e| format!("{}: {e}", path.display()))
-}
-
-fn copy_sidecar_if_stale(src: &Path, dst: &Path, built: &mut Vec<PathBuf>, failed: &mut Vec<String>) {
-    built.push(dst.to_path_buf());
-    let same = std::fs::read(src).ok().zip(std::fs::read(dst).ok()).is_some_and(|(a, b)| a == b);
-    if !same {
-        if let Err(e) = std::fs::copy(src, dst) {
-            failed.push(format!("{}: {e}", dst.display()));
-        }
-    }
-}
-
-fn gtx_replacements(
-    sources: &Path,
-    out: &Path,
-    include: Option<SystemTime>,
-    jobs: &mut Vec<(PathBuf, PathBuf, &'static str, &'static str)>,
-    failed: &mut Vec<String>,
-) -> Vec<PathBuf> {
-    const GTX_LOCAL_SHADOWS: [&str; 5] = [
-        "002e93a6cc2aa355",
-        "07c93bfb77fecebb",
-        "0e64f14fae060d04",
-        "96ccb14ef981fd85",
-        "dbdbf36298727135",
-    ];
-    const GTX_RAYTRACE_VBUFFER: [&str; 6] = [
-        "0fa0a1fcb90a8d21",
-        "41d9434155880e8a",
-        "6d7fe7745ab9c6d8",
-        "8e5d070d8d4793ea",
-        "08e50a381bf0a55d",
-        "381ef16494cc782d",
-    ];
-    let gtx_out = out.join("gtx");
-    let gtx_src = out.join(".gtx-src");
-    std::fs::create_dir_all(&gtx_out).unwrap_or_else(|e| panic!("{}: {e}", gtx_out.display()));
-    std::fs::create_dir_all(&gtx_src).unwrap_or_else(|e| panic!("{}: {e}", gtx_src.display()));
-    println!("cargo:rerun-if-changed={}", gtx_out.display());
-
-    let mut gtx_built = Vec::new();
-    let mut handled_sidecars = std::collections::HashSet::new();
-
-    let gtx_sources = sources.join("gtx");
-    if let Ok(entries) = std::fs::read_dir(&gtx_sources) {
-        let mut gtx_paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        gtx_paths.sort();
-        for path in gtx_paths {
+    // Dedicated SW-RT compiles (need -DLARP_SW_RT=1 + #include sw_rayquery.hlsli).
+    let sw_include = sources.join("sw_rayquery.hlsli");
+    if sw_include.is_file() {
+        let mut sw_jobs: Vec<(&Path, PathBuf, &str)> = Vec::new();
+        for path in &files {
             let (Some(name), Some(kind)) =
                 (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
-            else {
-                continue;
-            };
-            if !matches!(kind, "hlsl" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs") {
-                continue;
+            else { continue; };
+            if kind != "hlsl" { continue; }
+            let Some(profile) = profile(name) else { continue; };
+            let views_path = path.with_extension("views");
+            if !views_path.is_file() { continue; }
+            let dir = out.join("sw-rt");
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            let from_mod = modified(path);
+            let sw = dir.join(format!("{name}.dxil"));
+            let fresh_sw = modified(&sw).is_some_and(|made| Some(made) >= from_mod && Some(made) >= include);
+            if !fresh_sw {
+                sw_jobs.push((path.as_path(), sw, profile));
             }
-            let Some(profile) = profile(name) else {
-                failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
-                continue;
-            };
-            let from = modified(&path);
-            let extension = if kind == "hlsl" { "dxil" } else { kind };
-            let to = gtx_out.join(format!("{name}.{extension}"));
-            if kind != "hlsl" {
-                handled_sidecars.insert(to.clone());
-                copy_sidecar_if_stale(&path, &to, &mut gtx_built, failed);
-                continue;
-            }
-            gtx_built.push(to.clone());
-            let fresh = modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
-            if !fresh {
-                jobs.push((path.clone(), to, profile, "-O3"));
-            }
-            for sc_ext in ["interface", "cbvs", "srvs", "tsrvs", "tuavs"] {
-                let gtx_sc = gtx_sources.join(format!("{name}.{sc_ext}"));
-                let src_sc = if gtx_sc.is_file() { gtx_sc } else { sources.join(format!("{name}.{sc_ext}")) };
-                if src_sc.is_file() {
-                    let dst_sc = gtx_out.join(format!("{name}.{sc_ext}"));
-                    if handled_sidecars.insert(dst_sc.clone()) {
-                        copy_sidecar_if_stale(&src_sc, &dst_sc, &mut gtx_built, failed);
+            // Also stage the sidecar metadata into sw-rt/
+            for ext in ["views", "interface", "cbvs", "srvs", "tsrvs", "tuavs"] {
+                let src = path.with_extension(ext);
+                if src.is_file() {
+                    let dst = dir.join(format!("{name}.{ext}"));
+                    if modified(&dst) < modified(&src) {
+                        let _ = std::fs::copy(&src, &dst);
                     }
+                }
+            }
+        }
+        if !sw_jobs.is_empty() {
+            let compiler = dxc();
+            for (from, to, profile) in sw_jobs {
+                if let Err(e) = compile_sw(&compiler, from, &to, profile, &sw_include) {
+                    failed.push(e);
+                } else {
+                    built.push(to);
                 }
             }
         }
     }
 
-    for hash in GTX_LOCAL_SHADOWS {
-        let orig = sources.join(format!("{hash}.compute.hlsl"));
-        if !orig.is_file() {
-            continue;
-        }
-        let Ok(raw) = std::fs::read_to_string(&orig) else {
-            failed.push(format!("failed to read {}", orig.display()));
-            continue;
-        };
-        let transformed = format!(
-            "#define LARP_GTX_NO_RT_TRACE 1\n{}",
-            raw.replace(
-                "RaytracingAccelerationStructure scene0 : register(t248, space1); // structure view 0 (.views): the pass's fixed view",
-                "static const uint scene0 = 0u;",
-            )
-            .replace("RaytracingAccelerationStructure _rsS = ResourceDescriptorHeap[_rsH];", "uint _rsS = 0u;")
-            .replace("RaytracingAccelerationStructure _rs1S = ResourceDescriptorHeap[_rs1];", "uint _rs1S = 0u;")
-            .replace("RaytracingAccelerationStructure _rs3S = ResourceDescriptorHeap[_rs3];", "uint _rs3S = 0u;")
-        );
-        if transformed.contains("RaytracingAccelerationStructure") || transformed.contains("TraceRayInline") {
-            failed.push(format!("{}: unreplaced DXR token in GTX shadow variant", orig.display()));
-            continue;
-        }
-        let gen_hlsl = gtx_src.join(format!("{hash}.compute.hlsl"));
-        if let Err(e) = write_if_changed(&gen_hlsl, &transformed) {
-            failed.push(e);
-            continue;
-        }
-        let to = gtx_out.join(format!("{hash}.compute.dxil"));
-        gtx_built.push(to.clone());
-        let from = modified(&orig).max(modified(&gen_hlsl));
-        let fresh = modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
-        if !fresh {
-            jobs.push((gen_hlsl, to, "cs_6_6", "-O3"));
-        }
-        let iface = sources.join(format!("{hash}.compute.interface"));
-        if iface.is_file() {
-            let dst_iface = gtx_out.join(format!("{hash}.compute.interface"));
-            if handled_sidecars.insert(dst_iface.clone()) {
-                copy_sidecar_if_stale(&iface, &dst_iface, &mut gtx_built, failed);
-            }
-        }
-    }
-
-    for hash in GTX_RAYTRACE_VBUFFER {
-        let orig = sources.join(format!("{hash}.compute.hlsl"));
-        if !orig.is_file() {
-            continue;
-        }
-        let noop = "// GTX non-DXR no-op: preserves cleared V-buffer (65535u) and skips sky-reflection RT binning.\n[WaveSize(32)]\n[numthreads(32, 1, 1)]\nvoid main() {}\n";
-        let gen_hlsl = gtx_src.join(format!("{hash}.compute.hlsl"));
-        if let Err(e) = write_if_changed(&gen_hlsl, noop) {
-            failed.push(e);
-            continue;
-        }
-        let to = gtx_out.join(format!("{hash}.compute.dxil"));
-        gtx_built.push(to.clone());
-        let from = modified(&gen_hlsl);
-        let fresh = modified(&to).is_some_and(|made| Some(made) >= from);
-        if !fresh {
-            jobs.push((gen_hlsl, to, "cs_6_6", "-O3"));
-        }
-    }
-
-    gtx_built
+    assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    stage_replacements(&out, &built);
 }

@@ -162,14 +162,8 @@ $targetTriple = 'x86_64-pc-windows-msvc'
 $launcherDir = Join-Path $repo 'launcher'
 
 # The commit being released, and a clean checkout so the build matches it.
-if (Test-Path -LiteralPath (Join-Path $repo '.git')) {
-    $commit = (& git -C $repo rev-parse HEAD).Trim()
-    if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') { throw 'Could not read the checkout commit.' }
-} elseif ($AllowDirty) {
-    $commit = '926b76cb0a931daeb6f8bf04cd99907f4ff2f1cf'
-} else {
-    throw 'Could not read the checkout commit (.git missing; pass -AllowDirty).'
-}
+$commit = (& git -C $repo rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') { throw 'Could not read the checkout commit.' }
 if (-not $AllowDirty) {
     $status = & git -C $repo status --porcelain=v1 --untracked-files=all
     if ($LASTEXITCODE -ne 0) { throw 'Could not check the checkout for uncommitted changes.' }
@@ -181,16 +175,21 @@ if (-not $AllowDirty) {
 }
 
 # One version everywhere: the launcher reads its own to offer updates.
+# Supports stable X.Y.Z and SemVer prereleases X.Y.Z-beta.N / X.Y.Z-rc.N (where
+# CHANGELOG.md may already carry the base X.Y.Z section header).
 $version = Get-LauncherVersion (Join-Path $launcherDir 'src-tauri\Cargo.toml')
+$baseVersion = ($version -split '-', 2)[0]
+$changelogVersion = ([regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $repo 'CHANGELOG.md')), '(?m)^## (\d\S*)')).Groups[1].Value
 $versions = [ordered]@{
     'launcher/src-tauri/Cargo.toml' = $version
     'launcher/src-tauri/Cargo.lock' = Get-LauncherVersion (Join-Path $launcherDir 'src-tauri\Cargo.lock')
     'launcher/src-tauri/tauri.conf.json' = (Get-Content -Raw -LiteralPath (Join-Path $launcherDir 'src-tauri\tauri.conf.json') | ConvertFrom-Json).version
     'launcher/package.json' = (Get-Content -Raw -LiteralPath (Join-Path $launcherDir 'package.json') | ConvertFrom-Json).version
-    'CHANGELOG.md' = ([regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $repo 'CHANGELOG.md')), '(?m)^## (\d\S*)')).Groups[1].Value
 }
 $mismatches = @($versions.Values | Where-Object { $_ -isnot [string] -or $_ -cne $version })
-if ($version -notmatch '^\d+\.\d+\.\d+$' -or $mismatches.Count) {
+$changelogOk = ($changelogVersion -ceq $version) -or ($version -cmatch '-(?:beta|rc)\.\d+$' -and $changelogVersion -ceq $baseVersion)
+if ($version -cnotmatch '^\d+\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?$' -or $mismatches.Count -or -not $changelogOk) {
+    $versions['CHANGELOG.md'] = $changelogVersion
     throw "Versions disagree: $(($versions.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')."
 }
 
@@ -361,49 +360,6 @@ foreach ($source in $sources) {
         $shaderFiles[$odName] = $od
     }
 }
-$gtxOutput = Join-Path $shaderOutput 'gtx'
-$gtxSourceDir = Join-Path $shaderSource 'gtx'
-$gtxGenDir = Join-Path $shaderOutput '.gtx-src'
-if (Test-Path -LiteralPath $gtxOutput -PathType Container) {
-    $gtxPattern = '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|interface|cbvs|srvs|tsrvs|tuavs)$'
-    $gtxFiles = @(Get-ChildItem -LiteralPath $gtxOutput -File | Where-Object { $_.Name -match $gtxPattern } | Sort-Object Name)
-    foreach ($gtxFile in $gtxFiles) {
-        $gtxKey = "gtx/$($gtxFile.Name)"
-        if ($gtxFile.Extension -eq '.dxil') {
-            if ($gtxFile.Length -lt 32) {
-                throw "GTX shader output '$($gtxFile.FullName)' is incomplete. Rebuild before packaging."
-            }
-            $hlslName = [IO.Path]::ChangeExtension($gtxFile.Name, '.hlsl')
-            $gtxCustomSrc = Join-Path $gtxSourceDir $hlslName
-            $gtxAutoSrc = Join-Path $gtxGenDir $hlslName
-            $gtxSrcItem = if (Test-Path -LiteralPath $gtxCustomSrc -PathType Leaf) {
-                Get-Item -LiteralPath $gtxCustomSrc
-            } elseif (Test-Path -LiteralPath $gtxAutoSrc -PathType Leaf) {
-                Get-Item -LiteralPath $gtxAutoSrc
-            } else {
-                $null
-            }
-            if ($gtxSrcItem -and ($gtxFile.LastWriteTimeUtc -lt $gtxSrcItem.LastWriteTimeUtc -or
-                ($latestInclude -and $gtxFile.LastWriteTimeUtc -lt $latestInclude.LastWriteTimeUtc))) {
-                throw "GTX shader output '$($gtxFile.FullName)' is stale. Rebuild before packaging."
-            }
-        } else {
-            $gtxSideSrc = Join-Path $gtxSourceDir $gtxFile.Name
-            $baseSideSrc = Join-Path $shaderSource $gtxFile.Name
-            $expectedSide = if (Test-Path -LiteralPath $gtxSideSrc -PathType Leaf) {
-                $gtxSideSrc
-            } elseif (Test-Path -LiteralPath $baseSideSrc -PathType Leaf) {
-                $baseSideSrc
-            } else {
-                $null
-            }
-            if ($expectedSide -and (Get-FileHash -LiteralPath $gtxFile.FullName).Hash -ne (Get-FileHash -LiteralPath $expectedSide).Hash) {
-                throw "GTX shader metadata '$($gtxFile.FullName)' differs from its source. Rebuild before packaging."
-            }
-        }
-        $shaderFiles[$gtxKey] = $gtxFile
-    }
-}
 
 $package = 'vodka-win64'
 $zipName = "$package.zip"
@@ -459,16 +415,6 @@ if (Test-Path -LiteralPath $release) {
                     }
                     continue
                 }
-                if ($item.Name -eq 'shader-replace' -and $file.PSIsContainer -and $file.Name -eq 'gtx' -and
-                    -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                    foreach ($gtx in Get-ChildItem -LiteralPath $file.FullName -Force) {
-                        if ($gtx.PSIsContainer -or ($gtx.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-                            $gtx.Name -notmatch $subfolders['shader-replace'] -or $gtx.Name.EndsWith('.views')) {
-                            throw "Move '$($gtx.FullName)' out of the release folder before rebuilding."
-                        }
-                    }
-                    continue
-                }
                 if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                     $file.Name -notmatch $subfolders[$item.Name]) {
                     throw "Move '$($file.FullName)' out of the release folder before rebuilding."
@@ -492,9 +438,6 @@ try {
     }
     if ($shaderFiles.Contains("nvidia-od/$shadowName")) {
         New-Item -ItemType Directory -Path (Join-Path $payload 'shader-replace\nvidia-od') | Out-Null
-    }
-    if (@($shaderFiles.Keys | Where-Object { $_.StartsWith('gtx/') }).Count -gt 0) {
-        New-Item -ItemType Directory -Path (Join-Path $payload 'shader-replace\gtx') | Out-Null
     }
     foreach ($name in $shaderFiles.Keys) {
         Copy-Item -LiteralPath $shaderFiles[$name].FullName -Destination (Join-Path $payload "shader-replace/$name")
@@ -552,9 +495,6 @@ try {
         }
         if ($shaderFiles.Contains("nvidia-od/$shadowName")) {
             $deletes += 'RMDir "$INSTDIR\shader-replace\nvidia-od"'
-        }
-        if (@($shaderFiles.Keys | Where-Object { $_.StartsWith('gtx/') }).Count -gt 0) {
-            $deletes += 'RMDir "$INSTDIR\shader-replace\gtx"'
         }
         Set-Content -LiteralPath $uninstallFiles -Value $deletes -Encoding ascii
         Invoke-Build $repo @{} {

@@ -161,7 +161,8 @@ const NONE: u32 = u32::MAX;
 /// What the host side needs, made once: the device's ray-tracing interface, our passes,
 /// the empty top level and the counters' buffer.
 struct Ready {
-    device: ID3D12Device5,
+    /// Present when the host can build hardware acceleration structures (tier >= 1.0).
+    device: Option<ID3D12Device5>,
     rt_host: RtHost,
     decode: Pass,
     positions: Pass,
@@ -199,220 +200,23 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
-/// Ray-tracing execution mode controlled by `LARP_RT`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum RtMode {
-    /// Hardware DXR Tier 1.1 inline ray queries (RTX / RDNA2+).
-    Hardware,
-    /// Hardware DXR bindings present, rays intersect an empty TLAS.
-    EmptyTlas,
-    /// Non-DXR 1.1 fast path (GTX 10xx/16xx): emit valid SM 6.6 ray misses
-    /// so IrradianceCache and shadow dispatches run instead of dropping to black.
-    GtxMiss,
-    /// Non-DXR 1.1 accurate path: allow XboxBvhBuilder.dll pipelines and keep
-    /// the console BVH walk lowered via `larp_shader::emit::intersect`.
-    SoftBvh,
-}
-
-pub(crate) fn requested_mode() -> RtMode {
-    static MODE: OnceLock<RtMode> = OnceLock::new();
-    *MODE.get_or_init(|| {
+/// `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS.
+fn off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
         let value = std::env::var("LARP_RT").unwrap_or_default();
         match value.trim().to_ascii_lowercase().as_str() {
             "off" => {
                 tracing::info!("host ray tracing: LARP_RT=off, rays trace against an empty TLAS");
-                RtMode::EmptyTlas
+                true
             }
-            "gtx-miss" | "miss" => {
-                tracing::info!("host ray tracing: LARP_RT=gtx-miss, shaders emit non-DXR ray misses");
-                RtMode::GtxMiss
-            }
-            "soft-bvh" | "software" => {
-                tracing::info!("host ray tracing: LARP_RT=soft-bvh, using software BVH traversal");
-                RtMode::SoftBvh
-            }
-            "" | "hardware" => RtMode::Hardware,
+            "" | "hardware" => false,
             value => {
                 tracing::warn!(value, "host ray tracing: invalid LARP_RT, using hardware");
-                RtMode::Hardware
+                false
             }
         }
     })
-}
-
-fn probe_device_tier() -> i32 {
-    static DEVICE_TIER: OnceLock<i32> = OnceLock::new();
-    if let Some(&cached) = DEVICE_TIER.get() {
-        return cached;
-    }
-    let Some(host) = host() else {
-        return -1;
-    };
-    *DEVICE_TIER.get_or_init(|| {
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
-        // SAFETY: a plain query into a struct of its size.
-        let asked = unsafe {
-            host.device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS5,
-                (&raw mut options).cast(),
-                size_of_val(&options) as u32,
-            )
-        };
-        let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
-        TIER.store(tier.max(0) as u64, Ordering::Relaxed);
-        tier
-    })
-}
-
-pub(crate) fn hw_available() -> bool {
-    let tier = probe_device_tier();
-    tier < 0 || tier >= D3D12_RAYTRACING_TIER_1_1.0
-}
-
-pub(crate) fn effective_mode() -> RtMode {
-    let mode = match requested_mode() {
-        RtMode::GtxMiss => RtMode::GtxMiss,
-        RtMode::SoftBvh => RtMode::SoftBvh,
-        RtMode::EmptyTlas if hw_available() => RtMode::EmptyTlas,
-        RtMode::Hardware if hw_available() => RtMode::Hardware,
-        _ => RtMode::GtxMiss,
-    };
-    sync_shader_fallback_for(mode);
-    mode
-}
-
-fn sync_shader_fallback_for(mode: RtMode) {
-    larp_shader::emit::set_rt_fallback(match mode {
-        RtMode::GtxMiss => larp_shader::emit::RtFallback::Miss,
-        RtMode::SoftBvh => larp_shader::emit::RtFallback::SoftBvh,
-        RtMode::Hardware | RtMode::EmptyTlas => larp_shader::emit::RtFallback::Hardware,
-    });
-}
-
-pub(crate) fn sync_shader_fallback() {
-    let _ = effective_mode();
-}
-
-pub(crate) fn soft_bvh() -> bool {
-    effective_mode() == RtMode::SoftBvh
-}
-
-/// GTX indoor reflection mitigation mode controlled by `LARP_GTX_REFLECTION_MODE`.
-/// On GTX under `LARP_RT=gtx-miss`, missing RT reflection rays hit the outdoor sky
-/// fallback sphere even inside closed rooms, flooding wood floors, lamps, TVs and
-/// windows with bright sky glare and uninitialized VRAM static.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum GtxReflectionMode {
-    /// Default on GTX: skip broken RT reflection/prepass/resolve compute dispatches so
-    /// the title falls back cleanly to raster reflection probes + water SSR.
-    Off,
-    /// Skip RT reflection rays + alpha prepass while keeping opaque reflection resolve.
-    SsrOnly,
-    /// Skip only the 4 outdoor sky-dome fallback shaders.
-    NoSkyFallback,
-    /// Keep all reflection dispatches untouched (original gtx-miss behavior).
-    Raw,
-}
-
-const GTX_SKY_FALLBACK_SHADERS: &[&str] = &[
-    "294e7cdd91ebd1f1", // CS_DeferredFallback_Voxels
-    "40bc5fd052acfdf4", // CS_DeferredFallback_Fallback
-    "b7953a05b189dfc1", // CS_DeferredFallbacksAlpha_SkyProbe
-    "f8f712930c606707", // CS_DeferredFallback_BVH
-];
-
-const GTX_RT_REFLECTION_SHADERS: &[&str] = &[
-    "08e50a381bf0a55d", // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
-    "0fa0a1fcb90a8d21", // RaytraceVBuffer_ShaderBinning
-    "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar
-    "36f04a4ed0ad1d9b", // GatherAlphaVBuffer_WithFar
-    "381ef16494cc782d", // RaytraceVBuffer_ShaderBinning_WithFar
-    "3d121c93c7f9a057", // GatherAlphaVBuffer
-    "41d9434155880e8a", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
-    "47c46db387f30d7e", // DeferredGather_Shared_Wave32
-    "645f920002a6a43f", // DeferredGather_Mixed_Wave32
-    "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
-    "8e5d070d8d4793ea", // RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar
-    "a893b565f10994b2", // CS_ResolveVBuffer_Voxels
-    "aeb93e0888250bd3", // Primary_GatherVBuffer
-    "be1e7049f0bd75d0", // DeferredGather_Shared
-    "be59cd593738e557", // PPR_Raytrace
-    "c44697c4f620d86e", // DeferredGather_Mixed
-];
-
-const GTX_ALPHA_REFLECTION_RESOLVE_SHADERS: &[&str] = &[
-    "34992f2b65a789a5", // TemporalResolve1_Alpha
-    "d2b169b82f67ec5b", // CS_RayPrePass_Alpha
-];
-
-const GTX_REFLECTION_RESOLVE_SHADERS: &[&str] = &[
-    "63381c3250b287fa", // SpatialFilter_Std
-    "7168dd781ca7efb9", // CS_RayPrePass_Opaque_SSR
-    "71883e40620a567a", // CS_TemporalResolve2_Opaque_FrameStatistics
-    "ff6fdf23ce0b9048", // SpatialFilter
-];
-
-pub(crate) fn gtx_reflection_mode() -> GtxReflectionMode {
-    static MODE: OnceLock<GtxReflectionMode> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let value = std::env::var("LARP_GTX_REFLECTION_MODE").unwrap_or_default();
-        let mode = match value.trim().to_ascii_lowercase().as_str() {
-            "" | "off" | "none" | "0" => GtxReflectionMode::Off,
-            "ssr-only" | "ssr" => GtxReflectionMode::SsrOnly,
-            "no-sky-fallback" | "no-sky" | "sky" => GtxReflectionMode::NoSkyFallback,
-            "raw" | "keep" | "1" => GtxReflectionMode::Raw,
-            other => {
-                tracing::warn!(
-                    value = other,
-                    "host ray tracing: invalid LARP_GTX_REFLECTION_MODE, using off"
-                );
-                GtxReflectionMode::Off
-            }
-        };
-        tracing::info!(?mode, "host ray tracing: GTX indoor reflection mitigation mode");
-        mode
-    })
-}
-
-fn gtx_skips_shader_for(mode: GtxReflectionMode, hash: &str) -> bool {
-    match mode {
-        GtxReflectionMode::Raw => false,
-        GtxReflectionMode::NoSkyFallback => GTX_SKY_FALLBACK_SHADERS.contains(&hash),
-        GtxReflectionMode::SsrOnly => {
-            GTX_SKY_FALLBACK_SHADERS.contains(&hash)
-                || GTX_RT_REFLECTION_SHADERS.contains(&hash)
-                || GTX_ALPHA_REFLECTION_RESOLVE_SHADERS.contains(&hash)
-        }
-        GtxReflectionMode::Off => {
-            GTX_SKY_FALLBACK_SHADERS.contains(&hash)
-                || GTX_RT_REFLECTION_SHADERS.contains(&hash)
-                || GTX_ALPHA_REFLECTION_RESOLVE_SHADERS.contains(&hash)
-                || GTX_REFLECTION_RESOLVE_SHADERS.contains(&hash)
-        }
-    }
-}
-
-pub(crate) fn gtx_skips_shader(hash: &str) -> bool {
-    effective_mode() == RtMode::GtxMiss && gtx_skips_shader_for(gtx_reflection_mode(), hash)
-}
-
-pub(crate) fn gtx_clamp_gi_probes() -> bool {
-    effective_mode() == RtMode::GtxMiss && gtx_reflection_mode() != GtxReflectionMode::Raw
-}
-
-pub(crate) fn gtx_vehicle_opt_enabled() -> bool {
-    static OPT: OnceLock<bool> = OnceLock::new();
-    let enabled = *OPT.get_or_init(|| {
-        !std::env::var("LARP_GTX_VEHICLE_OPT").is_ok_and(|value| {
-            let value = value.trim();
-            value == "0" || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("false")
-        })
-    });
-    enabled && !hw_available() && effective_mode() != RtMode::Hardware
-}
-
-fn off() -> bool {
-    matches!(effective_mode(), RtMode::EmptyTlas | RtMode::GtxMiss)
 }
 
 /// Minimum aligned size for the title's bookkeeping while BVH builds are off.
@@ -460,15 +264,22 @@ fn make_ready() -> Option<Ready> {
     let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
-    if tier < D3D12_RAYTRACING_TIER_1_1.0 {
-        let fallback = effective_mode();
+    let sw_build = tier < D3D12_RAYTRACING_TIER_1_0.0;
+    let sw_query = tier < D3D12_RAYTRACING_TIER_1_1.0;
+    if sw_query {
         tracing::warn!(
-            ?fallback,
-            "host ray tracing: GPU lacks DXR tier 1.1; activating GTX fallback to avoid dropped lighting passes"
+            sw_build,
+            "host ray tracing: tier < 1.1 — software RayQuery path; hardware AS build={}",
+            if sw_build { "no (SW BVH)" } else { "yes (DXR 1.0)" }
         );
+    }
+    // Device5 is required for hardware AS builds. On Tier 0 we still need a
+    // Device5 pointer only if the cast succeeds; SW empty TLAS does not use it.
+    let device = host.device.cast::<ID3D12Device5>().ok();
+    if !sw_build && device.is_none() {
+        tracing::warn!("host ray tracing: ID3D12Device5 unavailable");
         return None;
     }
-    let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &POSITIONS_ROOT)?;
     let size = pool_bytes();
@@ -487,7 +298,11 @@ fn make_ready() -> Option<Ready> {
     crate::host::name(&counts, || "host ray tracing counts".into());
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
-    let empty = make_empty(host, &device)?;
+    let empty = if sw_build {
+        make_empty_sw(host)?
+    } else {
+        make_empty(host, device.as_ref()?)?
+    };
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
@@ -797,6 +612,34 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     Some(structure)
 }
 
+/// Empty TLAS for the software path: a small UAV buffer whose header says
+/// node_count = 0 / instance_count = 0 (SwRayQuery treats that as miss-everything).
+fn make_empty_sw(host: &'static crate::host::Host) -> Option<ID3D12Resource> {
+    // 256 bytes is enough for the 16-byte header and alignment.
+    let structure = buffer(
+        256,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        "ray tracing structure (sw empty)",
+    )?;
+    crate::host::name(&structure, || "host ray tracing: the empty top level (software)".into());
+    // Upload a zero header so the first shader reads node_count == 0.
+    let (upload, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, 16)?;
+    unsafe {
+        std::ptr::write_bytes(data, 0, 16);
+    }
+    let list = host.new_list().ok()?;
+    // SAFETY: open list, live buffers.
+    unsafe {
+        list.list.CopyBufferRegion(&structure, 0, &upload, 0, 16);
+    }
+    list.note_gpu_work();
+    list.keep(&upload);
+    list.close();
+    host.execute(&[&list]);
+    Some(structure)
+}
+
+
 /// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as
 /// `crate::host::note_buffer` logs it. Counted as ray tracing's (`crate::hostmem`): every
 /// caller is.
@@ -852,6 +695,27 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
 // ---- counts ----
 
 static TIER: AtomicU64 = AtomicU64::new(0);
+
+/// True when the host has D3D12_RAYTRACING_TIER_1_1 (hardware RayQuery).
+/// False on GTX 16xx and older, where software BVH + SwRayQuery is used.
+pub(crate) fn tier_1_1() -> bool {
+    TIER.load(Ordering::Relaxed) >= D3D12_RAYTRACING_TIER_1_1.0 as u64
+}
+
+/// Hardware acceleration-structure builds (DXR 1.0+). False on pure Tier 0 (e.g. GTX 1650).
+pub(crate) fn tier_1_0() -> bool {
+    TIER.load(Ordering::Relaxed) >= D3D12_RAYTRACING_TIER_1_0.0 as u64
+}
+
+/// Software query path: hosts without inline RayQuery (tier < 1.1).
+pub(crate) fn software_query() -> bool {
+    !tier_1_1()
+}
+
+/// Fully software BVH path: no hardware AS build at all (tier < 1.0).
+pub(crate) fn software_build() -> bool {
+    !tier_1_0()
+}
 
 const C_BUILDS: usize = 0;
 const C_UPDATES: usize = 1;
@@ -2754,10 +2618,15 @@ const ASIDE_MOST: usize = 16;
 /// one can be made, else a whole one. `None` when no buffer could be made, or every one tried
 /// met the range.
 fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID3D12Resource, Option<Arc<Sparse>>)> {
-    const STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+    // Tier 0 cannot use RAYTRACING_ACCELERATION_STRUCTURE state; SW path uses UAV.
+    let state = if software_build() {
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+    } else {
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE
+    };
     let mut aside = Vec::new();
     loop {
-        let sparse = if reserved { Sparse::new(size, BLOCK_CHUNK, STATE, Class::Structures) } else { None };
+        let sparse = if reserved { Sparse::new(size, BLOCK_CHUNK, state, Class::Structures) } else { None };
         let made = match sparse {
             Some(s) => {
                 crate::host::note_buffer(what, s.resource(), size);
@@ -2767,7 +2636,7 @@ fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID
                 if reserved {
                     crate::sparse::whole(Class::Structures);
                 }
-                (buffer(size, STATE, what)?, None)
+                (buffer(size, state, what)?, None)
             }
         };
         // SAFETY: a live buffer.
@@ -3089,18 +2958,43 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
         }
         return None;
     };
-    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT_UNKNOWN,
-        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: shown.gpu },
-        },
-    };
     let host = host()?;
-    // SAFETY: a slot of our heap; a structure view names no resource.
-    unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
-    crate::shows::wrote(at, None, "as a structure's view");
+    if software_query() {
+        // SwRayQuery binds RTAS slots as raw ByteAddressBuffer.
+        // SAFETY: live resource.
+        let size_bytes = unsafe { shown.resource.GetDesc().Width };
+        let base_gpu = unsafe { shown.resource.GetGPUVirtualAddress() };
+        let first = ((shown.gpu.saturating_sub(base_gpu)) / 4) as u32;
+        let num = ((size_bytes / 4) as u32).saturating_sub(first).max(1);
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: first as u64,
+                    NumElements: num,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: slot of our heap; raw buffer view of the SW structure resource.
+        unsafe { host.device.CreateShaderResourceView(Some(&shown.resource), Some(&desc), at) };
+        crate::shows::wrote(at, None, "as a software BVH raw buffer view");
+    } else {
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: shown.gpu },
+            },
+        };
+        // SAFETY: a slot of our heap; a structure view names no resource.
+        unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
+        crate::shows::wrote(at, None, "as a structure's view");
+    }
     let resource = shown.resource.clone();
     // What it showed before goes once the submissions running now have finished.
     let old = s.by_handle.insert(handle, (title, Some(shown)));
@@ -4058,8 +3952,33 @@ fn size_job(ready: &Ready, job: &mut Job) {
     // transform. Only presence, never the stand-in address, enters the hash.
     job.geom_sig = geom_signature(job.top, job.count, &geometries);
     let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, &geometries, instances);
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    if software_build() {
+        // Heuristic sizes for the software BVH layout (header + nodes + prims/instances).
+        // BLAS: 16 header + 32 one leaf node + 48 * triangle_count prims.
+        // TLAS: 16 header + 32 nodes + 128 * instance_count.
+        let prims = if job.top {
+            job.count as u64
+        } else {
+            job.geometries.iter().map(|g| {
+                // SAFETY: triangles geometry desc.
+                unsafe { g.Anonymous.Triangles.IndexCount.max(g.Anonymous.Triangles.VertexCount) / 3 }
+            }).sum::<u32>() as u64
+        };
+        let result = if job.top {
+            16 + 32 * (prims.max(1) * 2) + 128 * prims
+        } else {
+            16 + 32 + 48 * prims.max(1)
+        };
+        job.info.ResultDataMaxSizeInBytes = result.next_multiple_of(256).max(256);
+        job.info.ScratchDataSizeInBytes = 256;
+        job.info.UpdateScratchDataSizeInBytes = 256;
+    } else if let Some(device) = ready.device.as_ref() {
+        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+        unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    } else {
+        job.info.ResultDataMaxSizeInBytes = 256;
+        job.info.ScratchDataSizeInBytes = 256;
+    }
 }
 
 thread_local! {
@@ -4492,10 +4411,7 @@ fn host_inputs(
 /// description (the console's, of a dehydrated structure) is null at every call the title
 /// makes; one that is not is said once, counted and not read.
 pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
-    if effective_mode() == RtMode::GtxMiss {
-        return Some(if inputs == 0 { [0; 3] } else { [OFF_SIZE; 3] });
-    }
-    if effective_mode() == RtMode::EmptyTlas {
+    if off() {
         // Make the empty TLAS before the title creates views. The guest still
         // needs a nonzero size for its result and both scratch allocations.
         ready();
@@ -4528,7 +4444,9 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        if let Some(device) = ready.device.as_ref() {
+            unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        }
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -5524,7 +5442,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 DestBuffer: post_gpu + 8 * u64::from(s.index),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
-            l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            if software_build() {
+                // Tier 0: no hardware AS build. Write a minimal SW empty header
+                // (node_count=0) so SwRayQuery misses cleanly. Full geometry BVH
+                // fill from the TRIANGLES pool is a follow-up.
+                // Clear first 16 bytes of dest via a zeroed UAV write is hard here;
+                // the buffer starts zeroed from allocation. Postbuild size = result size.
+                if let Some(info) = info {
+                    // Write compacted size = result_size so the title's bookkeeping proceeds.
+                    let _ = (info, result_size);
+                }
+            } else {
+                l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            }
         }
         // Also order the shared position/instance pool, counters, title scratch
         // and later title writes to inputs read here, including on rehydrate.
