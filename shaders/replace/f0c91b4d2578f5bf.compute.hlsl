@@ -887,6 +887,12 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     uint rtEnable = cb5504_d[31].w; // +496 .w
 
     // Unified RT reflection acceptance test (replaces 3x frustum + 8x stochastic blocks in L3419..L4242).
+#ifdef LARP_GTX_MISS
+    // Under LARP_RT=gtx-miss (non-DXR GPUs), RT reflection rays always miss and cause
+    // blocky half-res / 16x16 tile artifacts on glass windows and car paint. Route pixels
+    // to the clean non-RT specular / Fresnel path instead.
+    bool rtFlag = false;
+#else
     bool rtFlag = true;
     if (rtEnable != 0u)
     {
@@ -925,6 +931,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
             }
         }
     }
+#endif
 
     // Anisotropic bent specular normal (L4249; deferred cross(T, Nbase) only when needed).
     if (rtFlag & (lobe0 == 0u) & ((flags2 & 4u) != 0u))

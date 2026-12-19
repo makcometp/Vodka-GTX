@@ -930,7 +930,15 @@ fn priority_opt_in(value: Option<&str>) -> bool {
 /// so the runner scopes the boost to the title's actual render phases.
 pub fn recording_priority_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| priority_opt_in(std::env::var("LARP_RECORD_PRIORITY").ok().as_deref()))
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_RECORD_PRIORITY").is_ok_and(|s| {
+            let s = s.trim();
+            s == "0"
+                || s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("false")
+                || s.eq_ignore_ascii_case("no")
+        })
+    })
 }
 
 /// Preserve the title's priority cap and any priority change during a phase.

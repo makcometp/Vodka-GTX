@@ -272,6 +272,11 @@ float4 main(PSInput input) : SV_Target0
         }
     }
 
+#ifdef LARP_GTX_TURBO
+    // Fast single-tap hardware bilinear lookup on GTX-turbo (avoids 4-tap bicubic B-spline reconstruction).
+    Texture2D<float4> bokehTex = ResourceDescriptorHeap[min(table_word(tabB, 64u), NULL_VIEW_SLOT)];
+    float3 rgb = bokehTex.SampleLevel(s2, sampleUV, 0.0f).rgb;
+#else
     // 4-tap bilinear B-spline bicubic reconstruction of half-res bokeh texture (table B + 0x40).
     const float2 invBokehSize = bokehSizeInfo.xy;
     const float2 bokehSize    = bokehSizeInfo.zw;
@@ -304,6 +309,7 @@ float4 main(PSInput input) : SV_Target0
     float3 row0 = mad(c10, s1.x, c00 * s0.x);
     float3 row1 = mad(c11, s1.x, c01 * s0.x);
     float3 rgb  = mad(row1, s1.y, row0 * s0.y);
+#endif
 
     return float4(rgb, alpha);
 }

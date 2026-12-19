@@ -108,6 +108,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     }
 
     // Per-channel optional 5-tap diagonal box blur (each channel samples ONLY its own inputs).
+#ifndef LARP_GTX_TURBO
     float r0 = asfloat(cb.Load(cbBase + 3012u));
     [branch]
     if (r0 > 0.0f)
@@ -183,6 +184,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         }
     }
 
+#endif // !LARP_GTX_TURBO
     RWTexture3D<float4> dstTex = ResourceDescriptorHeap[min(table_word(tab1, 0u), NULL_VIEW_SLOT)];
     dstTex[dtid] = float4(out0, out1, out2, out3);
 }

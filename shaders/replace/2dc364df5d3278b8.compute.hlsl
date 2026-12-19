@@ -693,6 +693,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float2 octUV = mad(float2(eu + ev, eu - ev), 0.5f, 0.5f);
 
             float mipF    = min(2.0f, log2(mad(8.0f, max(0.0f, mad(mipScale, rSq, -0.125f)), 1.0f)));
+#ifdef LARP_GTX_MISS
+            // Prevent crisp 8x8 probe-atlas mosaic blocks on smooth glass & car clearcoat.
+            mipF = clamp(mipF, 1.5f, 2.0f);
+#endif
             float mip0    = min(3.0f, floor(mipF));
             float mip1    = min(3.0f, mip0 + 1.0f);
             float mipFrac = frac(mipF);

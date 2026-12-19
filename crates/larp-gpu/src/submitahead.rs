@@ -59,7 +59,13 @@ fn opted_value(v: &str) -> bool {
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
+        let asked = std::env::var("LARP_SUBMIT_AHEAD").ok();
+        let active = match asked.as_deref().map(str::trim) {
+            Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") => false,
+            Some(v) if !v.is_empty() => opted_value(v),
+            _ => crate::rt::requested_mode() == crate::rt::RtMode::GtxMiss,
+        };
+        if !active {
             return false;
         }
         if !crate::host::late() {
@@ -101,6 +107,11 @@ static DONE: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     /// True on the `larp-submit-ahead` worker thread.
     static WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the caller is running on the `larp-submit-ahead` worker thread.
+pub(crate) fn on_worker() -> bool {
+    WORKER.get()
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Line> {

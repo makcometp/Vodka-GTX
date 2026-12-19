@@ -132,6 +132,9 @@ struct SwRayQuery {
     // TLAS walk
     int tlas_sp;
     uint tlas_stack[48];
+    uint cur_tlas_leaf_i;
+    uint cur_tlas_leaf_end;
+    uint cur_tlas_inst_base;
 
     // Current instance / BLAS
     bool in_blas;
@@ -173,12 +176,16 @@ struct SwRayQuery {
         blas_sp = 0;
         cur_leaf_i = 0;
         cur_leaf_end = 0;
+        cur_tlas_leaf_i = 0;
+        cur_tlas_leaf_end = 0;
+        cur_tlas_inst_base = 0;
 
         uint4 hdr = tlas.Load4(0u);
         if (hdr.x == 0u || hdr.y == 0u || (flags & RAY_FLAG_SKIP_TRIANGLES) != 0u) {
             active = false;
             return;
         }
+        cur_tlas_inst_base = hdr.w;
         // Push root node (nodes start at hdr.z)
         tlas_stack[tlas_sp++] = hdr.z; // byte offset of root node
     }
@@ -296,6 +303,58 @@ struct SwRayQuery {
                 }
             }
 
+            // ---- Pending TLAS leaf instances (resumes after each BLAS completes) ----
+            [loop]
+            while (cur_tlas_leaf_i < cur_tlas_leaf_end) {
+                uint inst_idx = cur_tlas_leaf_i++;
+                uint ioff = cur_tlas_inst_base + inst_idx * 128u;
+
+                uint id_and_mask = tlas.Load(ioff + 96u);
+                uint inst_mask = (id_and_mask >> 24) & 0xFFu;
+                if ((inst_mask & mask) == 0u) continue;
+
+                uint contrib_and_flags = tlas.Load(ioff + 100u);
+                uint iflags = (contrib_and_flags >> 24) & 0xFFu;
+
+                // Load transforms
+                float4 r0 = asfloat(tlas.Load4(ioff + 0u));
+                float4 r1 = asfloat(tlas.Load4(ioff + 16u));
+                float4 r2 = asfloat(tlas.Load4(ioff + 32u));
+                cur_inv = float3x4(r0, r1, r2);
+
+                float4 o0 = asfloat(tlas.Load4(ioff + 48u));
+                float4 o1 = asfloat(tlas.Load4(ioff + 64u));
+                float4 o2 = asfloat(tlas.Load4(ioff + 80u));
+                cur_o2w = float3x4(o0, o1, o2);
+
+                cur_inst_idx = inst_idx;
+                cur_inst_id = id_and_mask & 0x00FFFFFFu;
+                cur_contrib = contrib_and_flags & 0x00FFFFFFu;
+                cur_opaque_default = (iflags & 0x1u) == 0u;
+                cur_cull_disable = (iflags & 0x1u) != 0u;
+                cur_flip_winding = (iflags & 0x2u) != 0u;
+
+                uint blas_off = tlas.Load(ioff + 112u);
+                cur_blas_base = blas_off;
+
+                // Transform ray into object space
+                obj_ro = sw_xform_pt(cur_inv, ro);
+                obj_rd = sw_xform_dir(cur_inv, rd);
+                obj_inv_rd = rcp(obj_rd + float3(obj_rd == 0.0f) * 1e-20f);
+
+                // Enter BLAS
+                uint4 bh = tlas.Load4(blas_off);
+                if (bh.x == 0u) continue;
+                cur_prim_base = blas_off + bh.w;
+                in_blas = true;
+                blas_sp = 0;
+                cur_leaf_i = 0;
+                cur_leaf_end = 0;
+                blas_stack[blas_sp++] = blas_off + bh.z;
+                break;
+            }
+            if (in_blas) continue;
+
             // ---- TLAS walk ----
             if (tlas_sp == 0) {
                 active = false;
@@ -313,59 +372,11 @@ struct SwRayQuery {
                 continue;
 
             if ((left_or_leaf & 0x80000000u) != 0u) {
-                // TLAS leaf → one or more instances
+                // TLAS leaf -> queue all instances [first .. first + count)
                 uint count = (left_or_leaf >> 24) & 0x7Fu;
                 uint first = left_or_leaf & 0x00FFFFFFu;
-                uint4 hdr = tlas.Load4(0u);
-                uint inst_base = hdr.w;
-
-                [loop]
-                for (uint i = 0; i < count; i++) {
-                    uint inst_idx = first + i;
-                    uint ioff = inst_base + inst_idx * 128u;
-
-                    uint id_and_mask = tlas.Load(ioff + 96u);
-                    uint inst_mask = (id_and_mask >> 24) & 0xFFu;
-                    if ((inst_mask & mask) == 0u) continue;
-
-                    uint contrib_and_flags = tlas.Load(ioff + 100u);
-                    uint iflags = (contrib_and_flags >> 24) & 0xFFu;
-
-                    // Load transforms
-                    float4 r0 = asfloat(tlas.Load4(ioff + 0u));
-                    float4 r1 = asfloat(tlas.Load4(ioff + 16u));
-                    float4 r2 = asfloat(tlas.Load4(ioff + 32u));
-                    cur_inv = float3x4(r0, r1, r2);
-
-                    float4 o0 = asfloat(tlas.Load4(ioff + 48u));
-                    float4 o1 = asfloat(tlas.Load4(ioff + 64u));
-                    float4 o2 = asfloat(tlas.Load4(ioff + 80u));
-                    cur_o2w = float3x4(o0, o1, o2);
-
-                    cur_inst_idx = inst_idx;
-                    cur_inst_id = id_and_mask & 0x00FFFFFFu;
-                    cur_contrib = contrib_and_flags & 0x00FFFFFFu;
-                    cur_opaque_default = (iflags & 0x1u) == 0u; // D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE etc.
-                    cur_cull_disable = (iflags & 0x1u) != 0u;
-                    cur_flip_winding = (iflags & 0x2u) != 0u;
-
-                    uint blas_off = tlas.Load(ioff + 112u);
-                    cur_blas_base = blas_off;
-
-                    // Transform ray into object space
-                    obj_ro = sw_xform_pt(cur_inv, ro);
-                    obj_rd = sw_xform_dir(cur_inv, rd);
-                    obj_inv_rd = rcp(obj_rd + float3(obj_rd == 0.0f) * 1e-20f);
-
-                    // Enter BLAS
-                    uint4 bh = tlas.Load4(blas_off);
-                    if (bh.x == 0u) continue;
-                    cur_prim_base = blas_off + bh.w;
-                    in_blas = true;
-                    blas_sp = 0;
-                    blas_stack[blas_sp++] = blas_off + bh.z; // root node
-                    break; // process this BLAS before next instance
-                }
+                cur_tlas_leaf_i = first;
+                cur_tlas_leaf_end = first + count;
                 continue;
             } else {
                 // TLAS internal

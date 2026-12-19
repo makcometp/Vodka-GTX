@@ -365,29 +365,72 @@ fn structured_shadow(bytes: &[u8]) -> bool {
     bytes.len() == 40_636 && bytes[4..20] == STRUCTURED_SHADOW
 }
 
-/// Called with the selected DXGI adapter, before preparation or gameplay workers start.
-pub(crate) fn needs_shadow_od(vendor: u32, wine: bool, name: &str, umd: impl FnOnce() -> Option<u64>) -> bool {
-    if vendor != 0x10de || wine {
-        return false;
+/// Heap-pinned `File` slot for an append-only cache so returning `&File`
+/// remains valid even when the enclosing `HashMap` rehashes and reallocates its table.
+struct PinnedFile(*mut File);
+
+// SAFETY: `File` is Send + Sync and `PinnedFile` owns the unique heap allocation until `Drop`.
+unsafe impl Send for PinnedFile {}
+unsafe impl Sync for PinnedFile {}
+
+impl PinnedFile {
+    fn new(file: File) -> Self {
+        Self(Box::into_raw(Box::new(file)))
     }
-    let name = name.to_ascii_uppercase();
-    let mut words = name.split_ascii_whitespace();
-    let blackwell = words.clone().any(|word| word == "BLACKWELL")
-        || (!words.clone().any(|word| matches!(word, "ADA" | "QUADRO"))
-            && words.any(|word| word == "RTX")
-            && words.next().is_some_and(|model| {
-                let digits = model.strip_suffix("TI").or_else(|| model.strip_suffix('D')).unwrap_or(model);
-                matches!(digits.as_bytes(), [b'5', b'0', b'1'..=b'9', b'0'..=b'9'])
-            }));
-    if !blackwell {
-        return false;
+
+    fn as_ref(&self) -> &File {
+        // SAFETY: `self.0` stays allocated at a fixed heap address until `PinnedFile::drop`.
+        unsafe { &*self.0 }
     }
-    // DXGI 32.0.16.1692 corresponds to NVIDIA 616.92.
-    umd().is_some_and(|version| {
-        let build = ((version >> 16) & 0xffff) as u32;
-        let revision = (version & 0xffff) as u32;
-        revision < 10_000 && (61600..62100).contains(&((build % 10) * 10_000 + revision))
+}
+
+impl Drop for PinnedFile {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was created by `Box::into_raw` in `PinnedFile::new`.
+        unsafe { drop(Box::from_raw(self.0)) };
+    }
+}
+
+/// Controls whether non-RT `gtx-miss/` reflection & probe smoothing sidecars are active
+/// when `LARP_RT=gtx-miss` (`LARP_GTX_REFLECTION_MODE=off|raw` disables them for A/B checks).
+fn gtx_miss_reflection_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_GTX_REFLECTION_MODE")
+        .ok()
+        .as_deref()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("0" | "off" | "raw" | "false") => 0,
+        _ => 1,
     })
+}
+
+/// Append-only thread-safe variant cache (negative lookups are cached as `None`).
+#[derive(Default)]
+struct VariantCache(std::sync::Mutex<HashMap<ReplacementKey, Option<PinnedFile>>>);
+
+impl VariantCache {
+    fn get_or_load(&self, key: ReplacementKey, load_fn: impl FnOnce() -> Option<File>) -> Option<&File> {
+        {
+            let cache = self.0.lock().unwrap();
+            if let Some(entry) = cache.get(&key) {
+                return entry.as_ref().map(|pinned| {
+                    let ptr = pinned.as_ref() as *const File;
+                    // SAFETY: Append-only cache; entries are never overwritten or freed while `&self` is alive.
+                    unsafe { &*ptr }
+                });
+            }
+        }
+        let loaded = load_fn();
+        let mut cache = self.0.lock().unwrap();
+        let entry = cache.entry(key).or_insert_with(|| loaded.map(PinnedFile::new));
+        entry.as_ref().map(|pinned| {
+            let ptr = pinned.as_ref() as *const File;
+            // SAFETY: Append-only cache; entries are never overwritten or freed while `&self` is alive.
+            unsafe { &*ptr }
+        })
+    }
 }
 
 struct Replacements {
@@ -395,7 +438,11 @@ struct Replacements {
     // The folder opens before adapter selection. Only the affected host reads this file.
     shadow_od: OnceLock<Option<File>>,
     /// Cached software-RayQuery replacements (sw-rt/) for hosts without DXR 1.1.
-    sw_rt: std::sync::Mutex<HashMap<ReplacementKey, File>>,
+    sw_rt: VariantCache,
+    /// Cached gtx-miss sidecar replacements (gtx-miss/) when LARP_RT=gtx-miss.
+    gtx_miss: VariantCache,
+    /// Cached gtx-turbo GI/probe sidecar replacements (gtx-turbo/) when LARP_GTX_TURBO=1|2.
+    gtx_turbo: VariantCache,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -492,33 +539,93 @@ impl Replacements {
         ) {
             return None;
         }
-        // On hosts without DXR 1.1 prefer the software-RayQuery binary from sw-rt/
-        // when the shader declares RTAS views.
-        if !crate::rt::tier_1_1() && (base.heap || !base.views.is_empty()) {
-            if let Some(parent) = base.path.parent() {
-                let path = parent.join("sw-rt").join(base.path.file_name().unwrap_or_default());
-                if path.is_file() {
-                    let mut cache = self.sw_rt.lock().unwrap();
-                    if !cache.contains_key(&key) {
-                        match load(&path) {
-                            Ok((_, mut sw)) => {
-                                sw.views.clone_from(&base.views);
-                                sw.interface.clone_from(&base.interface);
-                                sw.heap = base.heap;
-                                tracing::info!(file = %path.display(), "SW-RT: using software RayQuery replacement");
-                                cache.insert(key, sw);
-                            }
-                            Err(e) => {
-                                tracing::warn!(file = %path.display(), %e, "SW-RT: failed to load software replacement");
-                            }
+        let rt_mode = crate::rt::requested_mode();
+        let has_rt = base.heap || !base.views.is_empty();
+        if rt_mode == crate::rt::RtMode::GtxMiss && (has_rt || gtx_miss_reflection_mode() != 0 || crate::rt::gtx_turbo_level() != 0) {
+            if crate::rt::gtx_turbo_level() != 0 && !has_rt {
+                if let Some(turbo) = self.gtx_turbo.get_or_load(key, || {
+                    let parent = base.path.parent()?;
+                    let path = parent.join("gtx-turbo").join(base.path.file_name().unwrap_or_default());
+                    if !path.is_file() {
+                        return None;
+                    }
+                    match load(&path) {
+                        Ok((_, mut turbo)) => {
+                            turbo.interface.clone_from(&base.interface);
+                            turbo.cbvs.clone_from(&base.cbvs);
+                            turbo.srvs.clone_from(&base.srvs);
+                            turbo.srv_shift_dword = base.srv_shift_dword;
+                            turbo.tsrvs.clone_from(&base.tsrvs);
+                            turbo.tsrv_shift_dword = base.tsrv_shift_dword;
+                            turbo.tuavs.clone_from(&base.tuavs);
+                            tracing::info!(file = %path.display(), "GTX-TURBO: using fast GI/probe replacement");
+                            Some(turbo)
+                        }
+                        Err(e) => {
+                            tracing::warn!(file = %path.display(), %e, "GTX-TURBO: failed to load sidecar");
+                            None
                         }
                     }
-                    if let Some(sw) = cache.get(&key) {
-                        // Entries stay in the process-lifetime FOLDER map; extend the borrow.
-                        return Some(unsafe { &*(sw as *const File) });
-                    }
+                }) {
+                    return Some(turbo);
                 }
             }
+            let gtx = self.gtx_miss.get_or_load(key, || {
+                let parent = base.path.parent()?;
+                let path = parent.join("gtx-miss").join(base.path.file_name().unwrap_or_default());
+                if !path.is_file() {
+                    return None;
+                }
+                match load(&path) {
+                    Ok((_, mut gtx)) => {
+                        gtx.interface.clone_from(&base.interface);
+                        gtx.cbvs.clone_from(&base.cbvs);
+                        gtx.srvs.clone_from(&base.srvs);
+                        gtx.srv_shift_dword = base.srv_shift_dword;
+                        gtx.tsrvs.clone_from(&base.tsrvs);
+                        gtx.tsrv_shift_dword = base.tsrv_shift_dword;
+                        gtx.tuavs.clone_from(&base.tuavs);
+                        tracing::info!(file = %path.display(), "GTX-MISS: using raster/GI replacement");
+                        Some(gtx)
+                    }
+                    Err(e) => {
+                        tracing::warn!(file = %path.display(), %e, "GTX-MISS: failed to load sidecar");
+                        None
+                    }
+                }
+            });
+            if gtx.is_some() || has_rt {
+                return gtx;
+            }
+        }
+        // On hosts without DXR 1.1 (or forced SW-RT) use software-RayQuery binary from sw-rt/.
+        if crate::rt::software_query() && (base.heap || !base.views.is_empty()) {
+            return self.sw_rt.get_or_load(key, || {
+                let parent = base.path.parent()?;
+                let path = parent.join("sw-rt").join(base.path.file_name().unwrap_or_default());
+                if !path.is_file() {
+                    return None;
+                }
+                match load(&path) {
+                    Ok((_, mut sw)) => {
+                        sw.views.clone_from(&base.views);
+                        sw.interface.clone_from(&base.interface);
+                        sw.heap = base.heap;
+                        sw.cbvs.clone_from(&base.cbvs);
+                        sw.srvs.clone_from(&base.srvs);
+                        sw.srv_shift_dword = base.srv_shift_dword;
+                        sw.tsrvs.clone_from(&base.tsrvs);
+                        sw.tsrv_shift_dword = base.tsrv_shift_dword;
+                        sw.tuavs.clone_from(&base.tuavs);
+                        tracing::info!(file = %path.display(), "SW-RT: using software RayQuery replacement");
+                        Some(sw)
+                    }
+                    Err(e) => {
+                        tracing::warn!(file = %path.display(), %e, "SW-RT: failed to load software replacement");
+                        None
+                    }
+                }
+            });
         }
         if !self.needs_sidecar(key, use_od) {
             return Some(base);
@@ -546,8 +653,14 @@ impl Replacements {
 
     fn identity(&self, use_od: bool) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
-        // Keep SW-RT (GTX) and hardware RayQuery caches distinct.
-        hash.update(&[u8::from(crate::rt::tier_1_1())]);
+        // Keep Hardware, SW-RT, GtxMiss, and GtxTurbo shader caches distinct.
+        hash.update(&[
+            crate::rt::requested_mode() as u8,
+            u8::from(crate::rt::tier_1_1()),
+            u8::from(crate::rt::software_query()),
+            gtx_miss_reflection_mode(),
+            crate::rt::gtx_turbo_level(),
+        ]);
         // A replacement for another adapter must not change even the file
         // count. A missing required sidecar still needs its refusal marker.
         let mut selected = Vec::with_capacity(self.files.len());
@@ -874,7 +987,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         refused,
         "shader replacements: folder read"
     );
-    Ok(Replacements { files, shadow_od: OnceLock::new(), sw_rt: std::sync::Mutex::new(HashMap::new()) })
+    Ok(Replacements { files, shadow_od: OnceLock::new(), sw_rt: VariantCache::default(), gtx_miss: VariantCache::default(), gtx_turbo: VariantCache::default() })
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -1316,7 +1429,7 @@ fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
             // On hardware DXR 1.1 hosts, RTAS slots must be KIND_STRUCTURE.
             // On SW-RT (GTX / tier < 1.1) the same slots are compiled as raw
             // ByteAddressBuffer (structure() == false).
-            let expect_rtas = crate::rt::tier_1_1();
+            let expect_rtas = !crate::rt::software_query() && crate::rt::requested_mode() != crate::rt::RtMode::GtxMiss;
             (root(&host.root_srvs)
                 && (!expect_rtas
                     && u8::try_from(register).is_ok_and(is_rtas_slot)
@@ -1768,7 +1881,7 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{File, ReplacementHash, Replacements, SHADOW, key, needs_shadow_od, retired};
+    use super::{File, ReplacementHash, Replacements, SHADOW, key, retired};
     use std::sync::OnceLock;
 
     #[test]
@@ -1785,25 +1898,6 @@ mod tests {
             (true, true, 64, 999_999, 606_782),
         ] {
             assert!(!face_rig_supported(amd, wine, wave, null, heap_view));
-        }
-    }
-
-    #[test]
-    fn shadow_guard_requires_native_blackwell_and_an_affected_driver() {
-        let name = "NVIDIA GeForce RTX 5070 Ti";
-        let umd = |revision: u64| (32u64 << 48) | (16u64 << 16) | revision;
-        for (revision, expected) in [(1599, false), (1600, true), (1692, true), (2099, true), (2100, false)] {
-            assert_eq!(needs_shadow_od(0x10de, false, name, || Some(umd(revision))), expected);
-        }
-        assert!(!needs_shadow_od(0x10de, false, name, || None));
-        assert!(!needs_shadow_od(0x10de, false, name, || Some((15 << 16) | 9144)));
-        assert!(!needs_shadow_od(0x10de, true, name, || panic!("Wine")));
-        assert!(!needs_shadow_od(0x1002, false, name, || panic!("AMD")));
-        for other in ["RTX 4090", "Quadro RTX 5000", "RTX 5000 Ada Generation", "RTX 500", "RTX 50000"] {
-            assert!(!needs_shadow_od(0x10de, false, other, || panic!("{other}")));
-        }
-        for model in ["RTX 5060 Ti", "RTX 5070TI", "RTX 5090 Laptop GPU", "RTX PRO 6000 Blackwell"] {
-            assert!(needs_shadow_od(0x10de, false, model, || Some(umd(1692))));
         }
     }
 
@@ -1845,7 +1939,9 @@ mod tests {
         let replacements = super::read(&dir, true).expect("read packaged shader replacements");
         let selected = |revision| {
             let umd = (32u64 << 48) | (16u64 << 16) | revision;
-            needs_shadow_od(0x10de, false, "NVIDIA GeForce RTX 5060 Ti", || Some(umd))
+            crate::vendor::HostPolicy::defaults(
+                crate::vendor::Vendor::Nvidia, 0, "NVIDIA GeForce RTX 5060 Ti", false, || Some(umd),
+            ).shadow_od
         };
         let name = "191ecaed66eea3b1.compute.dxil";
         let guarded = replacements.active(SHADOW, selected(1692));
@@ -2016,7 +2112,9 @@ mod tests {
         let folder = |base, od: Option<u8>| Replacements {
             files: [(SHADOW, file(base)), (pixel, file(3)), (other, file(4))].into(),
             shadow_od: od.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
-            sw_rt: std::sync::Mutex::new(HashMap::new()),
+            sw_rt: super::VariantCache::default(),
+            gtx_miss: super::VariantCache::default(),
+            gtx_turbo: super::VariantCache::default(),
         };
         let mut portable = folder(1, None);
         let without_face = portable.identity(false);
@@ -2177,7 +2275,9 @@ mod tests {
         let folder = Replacements {
             files: std::collections::HashMap::from([(promoted_key, promoted_file), (plain_key, plain_file)]),
             shadow_od: OnceLock::new(),
-            sw_rt: std::sync::Mutex::new(HashMap::new()),
+            sw_rt: super::VariantCache::default(),
+            gtx_miss: super::VariantCache::default(),
+            gtx_turbo: super::VariantCache::default(),
         };
         // With promotions disabled on this thread, the promoted replacement is cleanly
         // bypassed (`None`, zero refusals) while non-promoted replacements stay active.

@@ -127,7 +127,6 @@ fn dxc_include_path(path: &Path) -> String {
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
         .into_owned();
-    // Windows extended path: \\?\C:\... or //?/C:/... after slash rewrite.
     if let Some(rest) = s.strip_prefix(r"\\?\") {
         s = rest.to_owned();
     } else if let Some(rest) = s.strip_prefix("//?/") {
@@ -136,23 +135,17 @@ fn dxc_include_path(path: &Path) -> String {
     s.replace('\\', "/")
 }
 
-/// Compile a software-RayQuery variant (LARP_SW_RT=1 + include of the polyfill).
-/// Uses a temporary wrapper that `#include`s the polyfill so we do not depend on
-/// dxc's force-include flag spelling (`-Fi` / `-FI` / `/Fi`), which varies by version.
+/// Compile a software-RayQuery variant (`LARP_SW_RT=1` + `#include sw_rayquery.hlsli`).
 fn compile_sw(dxc: &Path, from: &Path, to: &Path, profile: &str, include_hlsli: &Path) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let wrapper = to.with_extension("sw-rt.hlsl");
     let inc_s = dxc_include_path(include_hlsli);
     let src_s = dxc_include_path(from);
-    let body = format!(
-        "#define LARP_SW_RT 1\n#include \"{inc_s}\"\n#include \"{src_s}\"\n"
-    );
+    let body = format!("#define LARP_SW_RT 1\n#include \"{inc_s}\"\n#include \"{src_s}\"\n");
     std::fs::write(&wrapper, body.as_bytes())
         .map_err(|e| format!("{}: {e}", wrapper.display()))?;
     let run = Command::new(dxc)
-        .args([
-            "-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect",
-        ])
+        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
         .arg(&wrapper)
         .arg("-Fo")
         .arg(&part)
@@ -161,6 +154,52 @@ fn compile_sw(dxc: &Path, from: &Path, to: &Path, profile: &str, include_hlsli: 
     let _ = std::fs::remove_file(&wrapper);
     if !run.status.success() {
         return Err(format!("{} (sw-rt):\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
+    }
+    std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+/// Compile a GTX-miss reflection/probe sidecar variant (`LARP_GTX_MISS=1`)
+/// into `target/shader-replace/gtx-miss/`.
+fn compile_gtx_miss(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+    let part = to.with_extension("dxil.part");
+    let wrapper = to.with_extension("gtx-miss.hlsl");
+    let src_s = dxc_include_path(from);
+    let body = format!("#define LARP_GTX_MISS 1\n#include \"{src_s}\"\n");
+    std::fs::write(&wrapper, body.as_bytes())
+        .map_err(|e| format!("{}: {e}", wrapper.display()))?;
+    let run = Command::new(dxc)
+        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+        .arg(&wrapper)
+        .arg("-Fo")
+        .arg(&part)
+        .output()
+        .map_err(|e| format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display()))?;
+    let _ = std::fs::remove_file(&wrapper);
+    if !run.status.success() {
+        return Err(format!("{} (gtx-miss):\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
+    }
+    std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+/// Compile a GTX-turbo probe fast-path sidecar variant (`LARP_GTX_MISS=1`, `LARP_GTX_TURBO=1`)
+/// into `target/shader-replace/gtx-turbo/`.
+fn compile_gtx_turbo(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+    let part = to.with_extension("dxil.part");
+    let wrapper = to.with_extension("gtx-turbo.hlsl");
+    let src_s = dxc_include_path(from);
+    let body = format!("#define LARP_GTX_MISS 1\n#define LARP_GTX_TURBO 1\n#include \"{src_s}\"\n");
+    std::fs::write(&wrapper, body.as_bytes())
+        .map_err(|e| format!("{}: {e}", wrapper.display()))?;
+    let run = Command::new(dxc)
+        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+        .arg(&wrapper)
+        .arg("-Fo")
+        .arg(&part)
+        .output()
+        .map_err(|e| format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display()))?;
+    let _ = std::fs::remove_file(&wrapper);
+    if !run.status.success() {
+        return Err(format!("{} (gtx-turbo):\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
     }
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
@@ -193,18 +232,20 @@ fn stage_replacements(out: &Path, built: &[PathBuf]) {
         if sidecar.is_file() {
             stage(&dir.join("nvidia-od"), &[sidecar]);
         }
-        // Stage software-RayQuery variants for GTX / non-tier-1.1 hosts.
-        let sw_dir = out.join("sw-rt");
-        if sw_dir.is_dir() {
-            let sw_files: Vec<PathBuf> = std::fs::read_dir(&sw_dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_file())
-                .collect();
-            if !sw_files.is_empty() {
-                stage(&dir.join("sw-rt"), &sw_files);
+        // Stage software-RayQuery and GTX sidecar variants for non-tier-1.1 hosts.
+        for sub in ["sw-rt", "gtx-miss", "gtx-turbo"] {
+            let sub_dir = out.join(sub);
+            if sub_dir.is_dir() {
+                let sub_files: Vec<PathBuf> = std::fs::read_dir(&sub_dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_file())
+                    .collect();
+                if !sub_files.is_empty() {
+                    stage(&dir.join(sub), &sub_files);
+                }
             }
         }
     }
@@ -306,8 +347,7 @@ fn replacements() {
         }
     }
     compile_pending(jobs, &mut failed);
-
-    // Dedicated SW-RT compiles (need -DLARP_SW_RT=1 + #include sw_rayquery.hlsli).
+    // Dedicated SW-RT compiles (need LARP_SW_RT=1 + #include sw_rayquery.hlsli).
     let sw_include = sources.join("sw_rayquery.hlsli");
     if sw_include.is_file() {
         let mut sw_jobs: Vec<(&Path, PathBuf, &str)> = Vec::new();
@@ -317,17 +357,14 @@ fn replacements() {
             else { continue; };
             if kind != "hlsl" { continue; }
             let Some(profile) = profile(name) else { continue; };
-            let views_path = path.with_extension("views");
-            if !views_path.is_file() { continue; }
+            if !path.with_extension("views").is_file() { continue; }
             let dir = out.join("sw-rt");
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let from_mod = modified(path);
             let sw = dir.join(format!("{name}.dxil"));
-            let fresh_sw = modified(&sw).is_some_and(|made| Some(made) >= from_mod && Some(made) >= include);
-            if !fresh_sw {
+            if !modified(&sw).is_some_and(|made| Some(made) >= from_mod && Some(made) >= include) {
                 sw_jobs.push((path.as_path(), sw, profile));
             }
-            // Also stage the sidecar metadata into sw-rt/
             for ext in ["views", "interface", "cbvs", "srvs", "tsrvs", "tuavs"] {
                 let src = path.with_extension(ext);
                 if src.is_file() {
@@ -343,13 +380,87 @@ fn replacements() {
             for (from, to, profile) in sw_jobs {
                 if let Err(e) = compile_sw(&compiler, from, &to, profile, &sw_include) {
                     failed.push(e);
-                } else {
-                    built.push(to);
                 }
             }
         }
     }
-
+    // Dedicated GTX-miss reflection/probe sidecars (disable broken RT-only tile flags
+    // on smooth glass/cars and apply pre-filtered mip floor to 8x8 octahedral probes).
+    const GTX_MISS_STEMS: &[&str] = &[
+        "f0c91b4d2578f5bf.compute",
+        "2dc364df5d3278b8.compute",
+        "940c2635dc1312f4.compute",
+    ];
+    let mut gtx_jobs: Vec<(&Path, PathBuf, &str)> = Vec::new();
+    let gtx_dir = out.join("gtx-miss");
+    for path in &files {
+        let (Some(name), Some(kind)) =
+            (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
+        else { continue; };
+        if kind != "hlsl" || !GTX_MISS_STEMS.contains(&name) { continue; }
+        let Some(profile) = profile(name) else { continue; };
+        std::fs::create_dir_all(&gtx_dir).unwrap_or_else(|e| panic!("{}: {e}", gtx_dir.display()));
+        let from_mod = modified(path);
+        let dst = gtx_dir.join(format!("{name}.dxil"));
+        if !modified(&dst).is_some_and(|made| Some(made) >= from_mod && Some(made) >= include) {
+            gtx_jobs.push((path.as_path(), dst, profile));
+        }
+        for ext in ["views", "interface", "cbvs", "srvs", "tsrvs", "tuavs"] {
+            let src = path.with_extension(ext);
+            if src.is_file() {
+                let sidecar = gtx_dir.join(format!("{name}.{ext}"));
+                if modified(&sidecar) < modified(&src) {
+                    let _ = std::fs::copy(&src, &sidecar);
+                }
+            }
+        }
+    }
+    if !gtx_jobs.is_empty() {
+        let compiler = dxc();
+        for (from, to, profile) in gtx_jobs {
+            if let Err(e) = compile_gtx_miss(&compiler, from, &to, profile) {
+                failed.push(e);
+            }
+        }
+    }
+    // Safe stripe-free GTX-turbo sidecars (default-on in LARP_RT=gtx-miss; LARP_GTX_TURBO=0 disables).
+    // 2dc364df/940c2635/34fb51b8 stay on full-grid gtx-miss/ to prevent vertical GI striping & hair blocks.
+    const GTX_TURBO_STEMS: &[&str] = &[
+        "0908c3a85098c08c.compute",
+        "456f02b52910aabc.pixel",
+    ];
+    let mut turbo_jobs: Vec<(&Path, PathBuf, &str)> = Vec::new();
+    let turbo_dir = out.join("gtx-turbo");
+    for path in &files {
+        let (Some(name), Some(kind)) =
+            (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
+        else { continue; };
+        if kind != "hlsl" || !GTX_TURBO_STEMS.contains(&name) { continue; }
+        let Some(profile) = profile(name) else { continue; };
+        std::fs::create_dir_all(&turbo_dir).unwrap_or_else(|e| panic!("{}: {e}", turbo_dir.display()));
+        let from_mod = modified(path);
+        let dst = turbo_dir.join(format!("{name}.dxil"));
+        if !modified(&dst).is_some_and(|made| Some(made) >= from_mod && Some(made) >= include) {
+            turbo_jobs.push((path.as_path(), dst, profile));
+        }
+        for ext in ["views", "interface", "cbvs", "srvs", "tsrvs", "tuavs"] {
+            let src = path.with_extension(ext);
+            if src.is_file() {
+                let sidecar = turbo_dir.join(format!("{name}.{ext}"));
+                if modified(&sidecar) < modified(&src) {
+                    let _ = std::fs::copy(&src, &sidecar);
+                }
+            }
+        }
+    }
+    if !turbo_jobs.is_empty() {
+        let compiler = dxc();
+        for (from, to, profile) in turbo_jobs {
+            if let Err(e) = compile_gtx_turbo(&compiler, from, &to, profile) {
+                failed.push(e);
+            }
+        }
+    }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
     stage_replacements(&out, &built);
 }
