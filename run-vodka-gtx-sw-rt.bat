@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions
-title Vodka-GTX v3.2 (Vodka 0.8.1) - SW-RT + 5GB VRAM
+title Vodka-GTX v5.6 (vodka 0.9.1) - SW-RT + 5GB VRAM
 
 set "SCRIPT_DIR=%~dp0"
 if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"

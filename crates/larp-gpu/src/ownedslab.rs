@@ -328,14 +328,13 @@ impl<H> ReuseSlabs<H> {
         Self { pools: Mutex::new([Vec::new(), Vec::new()]), counts, over_budget }
     }
 
-    fn sweep(&self, idle: impl Fn(u64) -> bool) {
+    fn sweep(&self, idle: impl Fn(u64) -> bool) -> Vec<ReuseHeap<H>> {
         let mut gone = Vec::new();
-        let Ok(mut pools) = self.pools.try_lock() else { return };
+        let Ok(mut pools) = self.pools.try_lock() else { return gone };
         for pool in pools.iter_mut() {
             gone.extend(pool.extract_if(.., |h| h.empty_since.is_some_and(&idle)));
         }
-        drop(pools);
-        drop(gone);
+        gone
     }
 }
 
@@ -524,22 +523,25 @@ pub(crate) fn reserved() -> u64 {
 fn budget_gate_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_COPY_SLAB_BUDGET").is_ok_and(|v| v.trim() == "1");
+        let on = match std::env::var("LARP_COPY_SLAB_BUDGET").ok().as_deref().map(str::trim) {
+            Some("1" | "on" | "true" | "yes") => true,
+            Some("0" | "off" | "false" | "no") => false,
+            _ => crate::rt::requested_mode() == crate::rt::RtMode::GtxMiss,
+        };
         tracing::info!(on, "perf: gate copy slab growth on card budget (LARP_COPY_SLAB_BUDGET)");
         on
     })
 }
 
-fn trim_idle<H>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) {
-    let Ok(mut locked) = slabs.try_lock() else { return };
+fn trim_idle<H>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) -> Vec<Now<H>> {
     let mut gone = Vec::new();
+    let Ok(mut locked) = slabs.try_lock() else { return gone };
     for bin in &mut locked.bins {
         if let Some(now) = bin.take_if(|n| Arc::strong_count(&n.book) == 1 && idle(n.last_used)) {
             gone.push(now);
         }
     }
-    drop(locked);
-    drop(gone);
+    gone
 }
 
 /// Called by the once-per-second host sweep. External resource references
@@ -549,8 +551,11 @@ pub(crate) fn sweep() {
         return;
     }
     let Some(f) = crate::cardmem::figures().filter(|f| f.budget != 0) else { return };
-    let (ms, frames) = if f.used > f.target() {
+    let gtx_miss = crate::rt::requested_mode() == crate::rt::RtMode::GtxMiss;
+    let (ms, frames) = if f.used > f.target() || (gtx_miss && f.used >= f.target()) {
         (2_000, 60)
+    } else if gtx_miss && f.used.saturating_add(128 << 20) >= f.target() {
+        (6_000, 180)
     } else if crate::cardmem::tight_budget() {
         (10_000, 300)
     } else {
@@ -558,9 +563,13 @@ pub(crate) fn sweep() {
     };
     let idle = |stamp| crate::host::long_ago(stamp, ms, frames);
     if reuse_enabled() {
-        REUSE_SLABS.sweep(|stamp| f.over_budget() || idle(stamp));
+        // Only empty heaps cross threads. Slot returns stay synchronous,
+        // and the Book stays with its heap through driver destruction.
+        let gone = REUSE_SLABS.sweep(|stamp| f.over_budget() || idle(stamp));
+        crate::host::release_each(gone, |h| h.size);
     } else {
-        trim_idle(&SLABS, idle);
+        let gone = trim_idle(&SLABS, idle);
+        crate::host::release_each(gone, |h| h.book.capacity);
     }
 }
 
@@ -822,7 +831,11 @@ mod tests {
         drop((full, fill));
         assert_eq!(releases.load(Relaxed), 1);
         assert_eq!(slabs.counts.kept.load(Relaxed), 4 * ALIGN);
-        slabs.sweep(|_| true);
+        let gone = slabs.sweep(|_| true);
+        assert!(slabs.pools.try_lock().unwrap()[PoolKind::Uploaded as usize].is_empty());
+        assert_eq!(slabs.counts.reserved.load(Relaxed), 4 * ALIGN);
+        assert_eq!(releases.load(Relaxed), 1);
+        drop(gone);
         assert_eq!(releases.load(Relaxed), 2);
         assert_eq!(slabs.counts.reserved.load(Relaxed), 0);
     }

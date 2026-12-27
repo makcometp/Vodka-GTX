@@ -20,7 +20,9 @@ fn lag() -> u64 {
         std::env::var("LARP_BURY_LAG")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(64)
+            .unwrap_or_else(|| {
+                if crate::rt::requested_mode() == crate::rt::RtMode::GtxMiss { 32 } else { 64 }
+            })
     })
 }
 

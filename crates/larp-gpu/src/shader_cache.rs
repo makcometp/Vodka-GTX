@@ -292,8 +292,11 @@ fn source_stamp(settings: &[u8; 32], warp: bool) -> [u8; 32] {
     hash.update(b"vodka source\0");
     hash.update(normalized);
     hash.update(&key::unhex::<32>(key::SOURCES_DIGEST).unwrap());
+    let occlude_roofs = std::env::var("LARP_GTX_OCCLUDE_ROOFS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
     hash.update(settings);
-    hash.update(&[u8::from(warp)]);
+    hash.update(&[u8::from(warp), emit::rt_fallback() as u8, u8::from(occlude_roofs)]);
     *hash.finalize().as_bytes()
 }
 
@@ -330,12 +333,14 @@ fn build() -> Arc<BuildState> {
         if let Some(state) = STATE.read().unwrap().as_ref().filter(|s| s.generation == generation && s.warp == warp) {
             return state.clone();
         }
+        let rt_mode = crate::rt::requested_mode();
         let settings = emit::effective_settings();
         let ready = warp || (selected && settings.view_heap != 0 && settings.view_title != 0);
         let settings_hash = emit::settings_hash(&settings);
         let signature = settings_hash[..16].try_into().unwrap();
         let eligible = ready
             && !warp
+            && rt_mode == crate::rt::RtMode::Hardware
             && key::release_build()
             && !cfg!(feature = "diagnostics")
             && crate::vendor::policy().translation_supported;

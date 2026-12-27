@@ -388,9 +388,11 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         uint group = group_id.x + ud[1].w;
         uint k = (view_dword(cbv_at(e_1_c0, 0u), 0u) & 31u) << 3u;
         uint tile = typed_rw_x(e_0_780, view_dword(raw_const(e_1_20, sh_1_20, k), 0u) + group);
-        tile_x = (tile & 0xffu) << 4u;
-        tile_y = ((tile >> 8u) & 0xffu) << 4u;
-        tile_flags = tile >> 16u;
+        // Widened tile word (x on bits 0-8, y on 9-16, flags 1-15, bit 0 put back),
+        // adapted from kelvaroq (github.com/fablinoo/kelvaroq, GPL-3.0-or-later).
+        tile_x = (tile & 0x1ffu) << 4u;
+        tile_y = ((tile >> 9u) & 0xffu) << 4u;
+        tile_flags = (tile >> 16u) | 1u;
     }
 
     // Clear console-wave exchange flags for both paths before Barrier 1.
@@ -849,10 +851,18 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                     mul_legacy(z_eval, lray_z));
 
                 bool has_sub_m0 = (0.0f < v38_sub);
+#ifdef LARP_GTX_MISS
+                // v4.5: Freeze temporal blue-noise jitter when no RT denoiser is active.
+                // Stops frame-to-frame shadow shimmering, stippled edges, and crawling contact grain.
+                uint frame_id = 0u;
+                float jitter = 0.5f;
+                float turn = 0.125f;
+#else
                 uint frame_id = view_dword(raw_const(e_0_140, sh_0_140, 1520u), 0u);
                 float bn_raw = tex_array(e_0_5e0).Load(int4(uint3(pix_ix & 63u, pix_iy & 63u, 0u), 0)).x;
                 float jitter = fract_(fmad(0.618034f, float(frame_id & 0x3fu), bn_raw));
                 float turn = fsub(jitter, trunc_(jitter));
+#endif
                 float j_sin = sin_turns(turn);
                 float j_cos = cos_turns(turn);
 
@@ -1121,6 +1131,27 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                             skip_pcss = true;
                     }
 
+#ifdef LARP_GTX_MISS
+                    // v4.5: Smooth 9-tap rotated tent/Gaussian hardware PCF (zero grain, soft edges).
+                    // Hardware bilinear SampleCmpLevelZero gives 36 effective texels of soft penumbra.
+                    float pcf_rx = fmul(p336_2, 1.35f);
+                    float pcf_ry = fmul(p336_3, 1.35f);
+                    float2 ax = float2(fmul(j_cos, pcf_rx), fmul(j_sin, pcf_ry));
+                    float2 ay = float2(fmul(fneg(j_sin), pcf_rx), fmul(j_cos, pcf_ry));
+                    float2 sm_uv0 = float2(sm_u, sm_v);
+                    float pcf_sum = 0.0f;
+                    pcf_sum = fmad(4.0f, tex(e_0_360).SampleCmpLevelZero(samp_3, sm_uv0, sm_z), pcf_sum);
+                    pcf_sum = fmad(2.0f, tex(e_0_360).SampleCmpLevelZero(samp_3, sm_uv0 + ax, sm_z), pcf_sum);
+                    pcf_sum = fmad(2.0f, tex(e_0_360).SampleCmpLevelZero(samp_3, sm_uv0 - ax, sm_z), pcf_sum);
+                    pcf_sum = fmad(2.0f, tex(e_0_360).SampleCmpLevelZero(samp_3, sm_uv0 + ay, sm_z), pcf_sum);
+                    pcf_sum = fmad(2.0f, tex(e_0_360).SampleCmpLevelZero(samp_3, sm_uv0 - ay, sm_z), pcf_sum);
+                    pcf_sum = fadd(tex(e_0_360).SampleCmpLevelZero(samp_3, sm_uv0 + ax + ay, sm_z), pcf_sum);
+                    pcf_sum = fadd(tex(e_0_360).SampleCmpLevelZero(samp_3, sm_uv0 - ax + ay, sm_z), pcf_sum);
+                    pcf_sum = fadd(tex(e_0_360).SampleCmpLevelZero(samp_3, sm_uv0 + ax - ay, sm_z), pcf_sum);
+                    pcf_sum = fadd(tex(e_0_360).SampleCmpLevelZero(samp_3, sm_uv0 - ax - ay, sm_z), pcf_sum);
+                    float sm_vis = fmul(0.0625f, pcf_sum);
+                    float cmp_sum = fmul(3.0f, sm_vis);
+#else
                     // ---- 3-tap hardware PCF compare (0x1cb0..0x1d60) ----
                     float cmp0 = tex(e_0_360).SampleCmpLevelZero(samp_3,
                         float2(fmad(p336_2, fadd(j_sin, j_sin), sm_u), fmad(p336_3, fmul(0.5f, j_cos), sm_v)), sm_z);
@@ -1130,6 +1161,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                         float2(fmad(p336_2, fmul(0.5f, j_sin), sm_u), fmad(p336_3, fmul(-0.125f, j_cos), sm_v)), sm_z);
                     float cmp_sum = fadd(fadd(cmp0, cmp1), cmp2);
                     float sm_vis = fmul(0.333333343f, cmp_sum);
+#endif
 
                     // ---- 12-tap PCSS blocker search + penumbra rings (0x1d64..0x2564) ----
                     if (!skip_pcss)
@@ -1180,7 +1212,11 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
 
                             float avg_z = fmad(rcp_(pmax(0.000010f, sum_w)), fneg(sum_wd), sm_z);
                             float pen = ((0.0f < sum_w) || (0.0f > sum_w)) ? mul_legacy(avg_z, pcss_z_mul) : 0.0f;
+#ifdef LARP_GTX_MISS
+                            pen = pmax(0.180000f, saturate(mul_legacy(pen, inv_pen_r)));
+#else
                             pen = pmax(0.031250f, saturate(mul_legacy(pen, inv_pen_r)));
+#endif
                             float pen_r2 = mul_legacy(pen, pen);
                             float inv_pen_r2 = rcp_(pen_r2);
                             float blend_k = mul_legacy(saturate(fmul(3.0f, pen)), pcss_blend);
@@ -1201,6 +1237,10 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                             float vis2 = mul_legacy(vis, vis);
                             float sm_v2 = fmad(vis, -2.0f, 3.0f);
                             pcss_out = fmad(blend_k, fmad(vis2, sm_v2, fneg(vis2)), vis2);
+#ifdef LARP_GTX_MISS
+                            // Blend 12-ring PCSS with smooth 9-tap tent PCF to eliminate discrete ring banding.
+                            pcss_out = fmad(0.55f, pcss_out, fmul(0.45f, sm_vis));
+#endif
                         }
                         sm_vis = pcss_out;
                     }
@@ -1277,9 +1317,14 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                                 uint nib = bfe_u32(0x18476352u, ((rem9 << 2u) + 0x1cu) & 0x1cu, 4u);
                                 ang_v = fmul(0.1f, float(nib & 0xffu));
                             }
+#ifdef LARP_GTX_MISS
+                            float sa = 0.70710678f;
+                            float ca = 0.70710678f;
+#else
                             float half_ang = fmad(ang_v, 0.5f, fneg(trunc_(fmul(0.5f, ang_v))));
                             float sa = sin_turns(half_ang);
                             float ca = cos_turns(half_ang);
+#endif
 
                             float pxf = float(px_u);
                             float pyf = float(py_u);
@@ -1613,6 +1658,10 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         float cs_k = fmad(fadd(-1.0f, acc), cs_v10_fade, 1.0f);
         float cs_d = saturate(mul_legacy(cs_v11_fade, cs_depth_v2));
         float cs_vis = saturate(fmad(fsub(acc, cs_k), cs_d, cs_k));
+#ifdef LARP_GTX_MISS
+        // Soften contact-shadow floor so grounded shadows under cars/feet stay smooth, never speckled black.
+        cs_vis = fmad(0.72f, cs_vis, 0.28f);
+#endif
         out_v8 = mul_legacy(cs_vis, out_v8);
     }
 

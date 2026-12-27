@@ -25,6 +25,10 @@
 //   tangent basis, tile coordinates, and atlas metadata.
 // - Coalesces tab1/tab0 descriptor table loads and buffer loads (camBuf, giBuf, envBuf, cbMain, probeBuf).
 
+#ifdef LARP_GTX_MISS
+#include "gtx_ambient_fallback.hlsli"
+#endif
+
 cbuffer UserData : register(b0, space0)
 {
     uint4 ud[2];
@@ -336,7 +340,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             if (any(sssRGB > 0.0f))
             {
                 float3 p36 = asfloat(sssBuf.Load3(raw_off(sssBase, profOff + 36u)));
-                float d = lerp(p36.y, p36.z, exp2(p36.x * log2(1.0f - sssThick)));
+                float d = lerp(p36.y, p36.z, exp2(p36.x * log2(max(1.0f - sssThick, 1e-4f))));
                 float3 e = exp2((-0.48089835f * d) / max(9.99999975e-05f, sssRGB));
                 transTint = (0.25f * e * mad(e, e, 3.0f)) * THREE_BY_PI;
             }
@@ -512,7 +516,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     if (topWeight.z < minW) { minSlot = 2u; minW = topWeight.z; }
                     if (topWeight.w < minW) { minSlot = 3u; minW = topWeight.w; }
 
-                    float key = exp2(log2(u) / w);
+                    float key = exp2(log2(max(u, 1e-6f)) / max(w, 1e-6f));
                     if (key > minW)
                     {
                         topIdx    = select(uint4(0u, 1u, 2u, 3u) == minSlot, (int)probeIdx, topIdx);
@@ -546,7 +550,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float invBnW   = 1.0f / (1.0f + wR + wL + wD + wU);
     float3 bnAvg   = (bnC + wR * bnR + wL * bnL + wD * bnD + wU * bnU) * invBnW;
     float bnLenAvg = (length(bnC) + wR * length(bnR) + wL * length(bnL) + wD * length(bnD) + wU * length(bnU)) * invBnW;
-    float3 bentVec = normalize(bnAvg) * bnLenAvg;
+    float bnAvgLen2 = dot(bnAvg, bnAvg);
+    float3 bentDir = (bnAvgLen2 > 1e-8f) ? (bnAvg * rsqrt(bnAvgLen2)) : N;
+    float3 bentVec = bentDir * bnLenAvg;
     float  bentLen = length(bentVec);
 
     float4 cbMain224 = asfloat(cbMain_d[14]);
@@ -558,7 +564,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float camScale = asfloat(cbCam_d[5].y); // +80 .y
         float distT    = saturate(0.0500000007f * camScale * cam68.y * invLinearZ);
         float pExp     = lerp(cbMain224.x, select(isFoliage, cbMain224.y, bentPowDefault), distT);
-        aoFinal        = exp2(pExp * log2(bentLen));
+        aoFinal        = exp2(pExp * log2(max(bentLen, 1e-4f)));
 
         float aoWeight = asfloat(cbMain_d[13].w); // +208 .w
         if (hasTrans)
@@ -570,8 +576,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         coneCos       = saturate(1.0f - aoBlend);
         if (aoBlend > 0.0f)
         {
-            float3 bentUnit = bentVec / aoFinal;
-            shDir = normalize(lerp(bentUnit, N, aoBlend));
+            float3 bentUnit = bentVec / max(aoFinal, 1e-4f);
+            float3 mixDir = lerp(bentUnit, N, aoBlend);
+            float mixLen2 = dot(mixDir, mixDir);
+            shDir = (mixLen2 > 1e-8f) ? (mixDir * rsqrt(mixLen2)) : N;
         }
     }
 
@@ -678,7 +686,17 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
 
         float3 transIrr = (transWSum > 0.0f) ? (transAcc / transWSum) : transFb;
+#ifdef LARP_GTX_MISS
+        // Smoothly clamp back-lit SSS/hair probe spikes in exposed diffIrr space (from working 12064fe).
+        diffIrr = SanitizeGtxHdr(diffIrr, 64.0f);
+        float3 transRaw     = SanitizeGtxHdr(transIrr * transTint, 65408.0f) * max(expCur.x, 0.0f);
+        float  transCeiling = max(dot(diffIrr, float3(0.2126f, 0.7152f, 0.0722f)), GTX_AMBIENT_FLOOR) * 0.25f;
+        float  transPeak    = max(transRaw.x, max(transRaw.y, transRaw.z));
+        float3 transContrib = transRaw / (1.0f + transPeak / max(transCeiling, 1e-4f));
+        diffIrr += transContrib;
+#else
         diffIrr = mad(transIrr * transTint, expCur.x, diffIrr);
+#endif
     }
 
     // 10. Distant ambient tint and sky fallback.
@@ -701,7 +719,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float4 skyUVXform = asfloat(cbTile_d[139]);
         float3 envSkyTint = asfloat(envBuf.Load3(envBias + 1276u));
 
-        float hTerm  = exp2(skyExp * log2(saturate(mad(worldPos.z, cbMain432.x, cbMain432.y))));
+        float hTerm  = exp2(skyExp * log2(max(saturate(mad(worldPos.z, cbMain432.x, cbMain432.y)), 1e-4f)));
         float skyLod = skyLodMax * saturate(1.0f - hTerm);
         float2 skyUV = mad(skyUVXform.zw, worldPos.xy, skyUVXform.xy);
 
@@ -725,7 +743,20 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         diffIrr = mad(skyContrib, radialFade, diffIrr);
     }
 
+    float bentDotN = saturate(1.17647052f * dot(shDir * bentLen, N));
+#ifdef LARP_GTX_MISS
+    // Exposure-aware indoor lift AFTER * hfTint and BEFORE * expCur.y (from working 12064fe).
+    float3 diffExposed = SanitizeGtxHdr(diffIrr * hfTint, 64.0f);
+    float3 gtxSkyTint = SanitizeGtxHdr(asfloat(envBuf.Load3(envBias + 1276u)), 65408.0f);
+    float  gtxSkyLum  = max(dot(gtxSkyTint, float3(0.2126f, 0.7152f, 0.0722f)), 1e-4f);
+    float3 gtxSkyNorm = clamp(gtxSkyTint / gtxSkyLum, float3(0.60f, 0.60f, 0.60f), float3(1.30f, 1.30f, 1.30f));
+    float  gtxIndoorScale = lerp(1.00f, 0.25f, saturate((expCur.x - 2.0f) * 0.16666667f));
+    float3 gtxBounce    = EvalGtxIndirectBounce(N, gtxSkyNorm * (0.60f * gtxIndoorScale), gtxSkyNorm * (0.40f * gtxIndoorScale), max(aoFinal, 0.20f));
+    diffExposed = LiftCrushedShadowLinear(diffExposed, gtxBounce);
+    float3 diffFinal = SanitizeGtxHdr(diffExposed * expCur.y, 65408.0f);
+#else
     float3 diffFinal = (diffIrr * hfTint) * expCur.y;
+#endif
     if (packFlag != 0u)
     {
         RWTexture2D<float4> outDiffP = uavTab1_480;
@@ -741,9 +772,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const uint probeMetaIdx = min(asuint(selectedProbe), BUF_MAX_INDEX);
     uint  ageByte = asuint(probeAgeBuf[probeMetaIdx].y);
     float agePow  = asfloat(cbMain_d[8].x);
-    float ageVal  = exp2(agePow * log2(mad(-0.00392156886f, (float)ageByte, 1.0f)));
+    float ageVal  = exp2(agePow * log2(max(mad(-0.00392156886f, (float)ageByte, 1.0f), 1e-4f)));
 
-    float bentDotN = saturate(1.17647052f * dot(shDir * bentLen, N));
     uint  metaWord = select(noProbeFound, 128u, 0u) | ((uint)(7.0f * bentDotN) << 4u) | (uint)(15.0f * ageVal);
     RWTexture2D<float4> outMetaTex = uavTab1_352;
     outMetaTex[pix] = float4(asfloat(metaWord), 0.0f, 0.0f, 0.0f);
@@ -839,23 +869,31 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float3 s1rgb = probeAtlasTex.SampleLevel(s0, uv1, mip1).xyz;
 
             float3 specRGB = lerp(s0rgb, s1rgb, mipFrac);
+            float x   = min(10.0f, 0.0199999996f * linearZ);
+            float exP = exp2(1.44269502f * x);
+            float exN = exp2(-1.44269502f * x);
+            float th  = saturate((exP - exN) / max(exP + exN, 1e-6f));
+            float2 specAo = isSub3
+                ? asfloat(cbMain_d[15].xy)
+                : cbMain224.zw;
+            float aoExp   = max(specAo.x, specAo.y * (th * th));
+            float aoScale = exp2(log2(max(saturate(bentDotN), 1e-4f)) * aoExp);
             if (sp == 0u)
             {
-                float x   = min(10.0f, 0.0199999996f * linearZ);
-                float exP = exp2(1.44269502f * x);
-                float exN = exp2(-1.44269502f * x);
-                float th  = saturate((exP - exN) / (exP + exN));
-                float2 specAo = isSub3
-                    ? asfloat(cbMain_d[15].xy)
-                    : cbMain224.zw;
-                float aoExp   = max(specAo.x, specAo.y * (th * th));
-                float aoScale = exp2(log2(saturate(bentDotN)) * aoExp);
+#ifdef LARP_GTX_MISS
+                outSpec1Tex[pix] = float4(EvalGtxProbeSpecular(specRGB, diffFinal, aoScale, bentDotN, aoFinal, expCur.y, false), 0.0f);
+#else
                 outSpec1Tex[pix] = float4(specRGB * aoScale, 0.0f);
+#endif
             }
             else
             {
                 RWTexture2D<float4> outSpec2Tex = uavTab1_416;
+#ifdef LARP_GTX_MISS
+                outSpec2Tex[pix] = float4(EvalGtxProbeSpecular(specRGB, diffFinal, aoScale, bentDotN, aoFinal, expCur.y, true), 0.0f);
+#else
                 outSpec2Tex[pix] = float4(specRGB, 0.0f);
+#endif
             }
         }
     }

@@ -26,6 +26,18 @@
 // The names are the decompile's numbers of 07c9's translation, its descriptor-heap
 // arrays put back as ResourceDescriptorHeap (README "Descriptors").
 
+// One Wave32 group publishes one atlas entry per tile. The lane that chose
+// the entry also wrote the tile table. Read its register directly instead of
+// relying on other lanes seeing an unsynchronised groupshared store.
+uint shadow_rays_tile_entry(uint entry, uint leader)
+{
+    // An earlier return can leave a tile without its writer. Never read an
+    // inactive lane. Values below 256 tell the store path to skip the atlas.
+    bool live = (WaveActiveBallot(true).x & (1u << leader)) != 0u;
+    uint value = WaveReadLaneAt(entry, live ? leader : WaveGetLaneIndex());
+    return live ? value : 0u;
+}
+
 struct BindlessCBV_1_1_1
 {
     float4 _m0[4096];
@@ -56,7 +68,11 @@ uint shifted(uint slot, uint off) { return shadow_rays_shift_off(shadow_rays_vie
 // address and page-faulted or hung the GPU at the world's first frames.
 static const uint TITLE_LIMIT = 606782u;
 static const uint SHIFT_STRUCTURE = 0x80u;
+#ifdef LARP_GTX_NO_RT_TRACE
+bool shows_structure(uint slot) { return false; }
+#else
 bool shows_structure(uint slot) { return slot < TITLE_LIMIT && view_shifts.Load<uint>(slot * 4) == SHIFT_STRUCTURE; }
+#endif
 ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 RWByteAddressBuffer heap_uav_raw(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -626,6 +642,19 @@ ShadowRaysHit shadow_rays_miss(float tmax)
 //   let one go on that the console would have ended.
 // - The LDS stack and the walk's registers are gone with the walk.
 // - `kind` and `bound`: the hit kind the walk is entered with and the matched path's bound (shadow_rays_body_at).
+#ifdef LARP_GTX_NO_RT_TRACE
+ShadowRaysHit shadow_rays_trace_at(uint scene, float3 origin, float tmin, float3 direction,
+                                   float tmax, ShadowRaysPass p, SamplerState s0, uint kind, float bound)
+{
+    return shadow_rays_miss(tmax);
+}
+
+ShadowRaysHit shadow_rays_trace(uint scene, float3 origin, float tmin, float3 direction,
+                                float tmax, ShadowRaysPass p, SamplerState s0)
+{
+    return shadow_rays_miss(tmax);
+}
+#else
 ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3 origin, float tmin, float3 direction,
                                    float tmax, ShadowRaysPass p, SamplerState s0, uint kind, float bound)
 {
@@ -686,3 +715,4 @@ ShadowRaysHit shadow_rays_trace(RaytracingAccelerationStructure scene, float3 or
 {
     return shadow_rays_trace_at(scene, origin, tmin, direction, tmax, p, s0, 0u, 0.0f);
 }
+#endif

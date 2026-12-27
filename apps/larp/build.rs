@@ -163,12 +163,15 @@ fn compile_sw(dxc: &Path, from: &Path, to: &Path, profile: &str, include_hlsli: 
 fn compile_gtx_miss(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let wrapper = to.with_extension("gtx-miss.hlsl");
+    let inc_dir = from.parent().map(dxc_include_path).unwrap_or_else(|| ".".to_owned());
     let src_s = dxc_include_path(from);
     let body = format!("#define LARP_GTX_MISS 1\n#include \"{src_s}\"\n");
     std::fs::write(&wrapper, body.as_bytes())
         .map_err(|e| format!("{}: {e}", wrapper.display()))?;
     let run = Command::new(dxc)
         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+        .arg("-I")
+        .arg(&inc_dir)
         .arg(&wrapper)
         .arg("-Fo")
         .arg(&part)
@@ -186,12 +189,15 @@ fn compile_gtx_miss(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result
 fn compile_gtx_turbo(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let wrapper = to.with_extension("gtx-turbo.hlsl");
+    let inc_dir = from.parent().map(dxc_include_path).unwrap_or_else(|| ".".to_owned());
     let src_s = dxc_include_path(from);
     let body = format!("#define LARP_GTX_MISS 1\n#define LARP_GTX_TURBO 1\n#include \"{src_s}\"\n");
     std::fs::write(&wrapper, body.as_bytes())
         .map_err(|e| format!("{}: {e}", wrapper.display()))?;
     let run = Command::new(dxc)
         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+        .arg("-I")
+        .arg(&inc_dir)
         .arg(&wrapper)
         .arg("-Fo")
         .arg(&part)
@@ -386,10 +392,16 @@ fn replacements() {
     }
     // Dedicated GTX-miss reflection/probe sidecars (disable broken RT-only tile flags
     // on smooth glass/cars and apply pre-filtered mip floor to 8x8 octahedral probes).
+    // v4.5: Added 191ecaed (flicker-free soft 9-tap PCF/PCSS + smooth contact shadows),
+    // 34fb51b8 (NaN/firefly-safe temporal GI + safe tonemap_inv), and 7c649c42
+    // (flicker-free bloom + soft firefly rolloff for indoor neon/eyes/highlights).
     const GTX_MISS_STEMS: &[&str] = &[
         "f0c91b4d2578f5bf.compute",
         "2dc364df5d3278b8.compute",
         "940c2635dc1312f4.compute",
+        "191ecaed66eea3b1.compute",
+        "34fb51b8a0312e82.compute",
+        "7c649c422f6208e4.pixel",
     ];
     let mut gtx_jobs: Vec<(&Path, PathBuf, &str)> = Vec::new();
     let gtx_dir = out.join("gtx-miss");
@@ -423,11 +435,106 @@ fn replacements() {
             }
         }
     }
+    // Restored from 12064fe: compile 5 heavy CS_TraceShadowRays_* local-light shadow passes
+    // into gtx-miss/ with LARP_GTX_NO_RT_TRACE=1 (valid miss UAV output, zero BVH/RayQuery work)
+    // and 6 RaytraceVBuffer binning passes as clean no-op compute shaders.
+    const GTX_LOCAL_SHADOWS: &[&str] = &[
+        "002e93a6cc2aa355",
+        "07c93bfb77fecebb",
+        "0e64f14fae060d04",
+        "96ccb14ef981fd85",
+        "dbdbf36298727135",
+    ];
+    // v4.4: Removed GTX_RAYTRACE_VBUFFER empty `void main() {}` no-ops. All 6 shaders
+    // contain InterlockedAdd atomics and write packed UAV textures/buffers; leaving them
+    // uninitialized caused stale VRAM rainbow/magenta/cyan/green blotches on shadows.
+    // Delete any stale v4.3 no-op binaries from gtx_dir so incremental rebuilds stay clean.
+    const REMOVED_GTX_VBUFFER_NOOPS: &[&str] = &[
+        "0fa0a1fcb90a8d21",
+        "41d9434155880e8a",
+        "6d7fe7745ab9c6d8",
+        "8e5d070d8d4793ea",
+        "08e50a381bf0a55d",
+        "381ef16494cc782d",
+    ];
+    for hash in REMOVED_GTX_VBUFFER_NOOPS {
+        let _ = std::fs::remove_file(gtx_dir.join(format!("{hash}.compute.dxil")));
+    }
+    let gtx_src = out.join(".gtx-src");
+    let mut gtx_raw_jobs: Vec<(PathBuf, PathBuf, &str)> = Vec::new();
+    for hash in GTX_LOCAL_SHADOWS {
+        let orig = sources.join(format!("{hash}.compute.hlsl"));
+        if !orig.is_file() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&orig) else {
+            failed.push(format!("failed to read {}", orig.display()));
+            continue;
+        };
+        let transformed = format!(
+            "#define LARP_GTX_NO_RT_TRACE 1\n{}",
+            raw.replace(
+                "RaytracingAccelerationStructure scene0 : register(t248, space1); // structure view 0 (.views): the pass's fixed view",
+                "static const uint scene0 = 0u;",
+            )
+            .replace("RaytracingAccelerationStructure _rsS = ResourceDescriptorHeap[_rsH];", "uint _rsS = 0u;")
+            .replace("RaytracingAccelerationStructure _rs1S = ResourceDescriptorHeap[_rs1];", "uint _rs1S = 0u;")
+            .replace("RaytracingAccelerationStructure _rs3S = ResourceDescriptorHeap[_rs3];", "uint _rs3S = 0u;")
+        );
+        if transformed.contains("RaytracingAccelerationStructure") || transformed.contains("TraceRayInline") || transformed.contains("RayQuery") {
+            failed.push(format!("{}: unreplaced DXR token in GTX local-shadow variant", orig.display()));
+            continue;
+        }
+        std::fs::create_dir_all(&gtx_dir).unwrap_or_else(|e| panic!("{}: {e}", gtx_dir.display()));
+        std::fs::create_dir_all(&gtx_src).unwrap_or_else(|e| panic!("{}: {e}", gtx_src.display()));
+        let gen_hlsl = gtx_src.join(format!("{hash}.compute.hlsl"));
+        let cur_same = std::fs::read_to_string(&gen_hlsl).is_ok_and(|cur| cur == transformed);
+        if !cur_same {
+            if let Err(e) = std::fs::write(&gen_hlsl, transformed.as_bytes()) {
+                failed.push(format!("{}: {e}", gen_hlsl.display()));
+                continue;
+            }
+        }
+        let dst = gtx_dir.join(format!("{hash}.compute.dxil"));
+        let from_mod = modified(&orig).max(modified(&gen_hlsl));
+        if !modified(&dst).is_some_and(|made| Some(made) >= from_mod && Some(made) >= include) {
+            gtx_raw_jobs.push((gen_hlsl, dst, "cs_6_6"));
+        }
+    }
+    // (GTX_RAYTRACE_VBUFFER no-op generation removed in v4.4 — see REMOVED_GTX_VBUFFER_NOOPS above.)
+    if !gtx_raw_jobs.is_empty() {
+        let compiler = dxc();
+        let inc_dir = dxc_include_path(&sources);
+        for (from, to, profile) in gtx_raw_jobs {
+            let part = to.with_extension("dxil.part");
+            let run = Command::new(&compiler)
+                .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+                .arg("-I")
+                .arg(&inc_dir)
+                .arg(&from)
+                .arg("-Fo")
+                .arg(&part)
+                .output();
+            match run {
+                Ok(out) if out.status.success() => {
+                    if let Err(e) = std::fs::rename(&part, &to) {
+                        failed.push(format!("{}: {e}", to.display()));
+                    }
+                }
+                Ok(out) => failed.push(format!("{}:
+{}", from.display(), String::from_utf8_lossy(&out.stderr))),
+                Err(e) => failed.push(format!("dxc ({}) did not start: {e}", compiler.display())),
+            }
+        }
+    }
     // Safe stripe-free GTX-turbo sidecars (default-on in LARP_RT=gtx-miss; LARP_GTX_TURBO=0 disables).
     // 2dc364df/940c2635/34fb51b8 stay on full-grid gtx-miss/ to prevent vertical GI striping & hair blocks.
+    // 191ecaed66eea3b1 (shadows) stays on full 12-tap PCSS + 12-step contact shadows
+    // to prevent binary black shadow edges and missing contact shadows under cars/feet.
     const GTX_TURBO_STEMS: &[&str] = &[
         "0908c3a85098c08c.compute",
         "456f02b52910aabc.pixel",
+        "7c1419b5888b6d38.compute",
     ];
     let mut turbo_jobs: Vec<(&Path, PathBuf, &str)> = Vec::new();
     let turbo_dir = out.join("gtx-turbo");

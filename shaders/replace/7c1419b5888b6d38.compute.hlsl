@@ -1305,7 +1305,11 @@ void comp_main()
         uint _1638 = 1065353216u;
         uint _1640 = 1065353216u;
         uint _1642 = _821;
+#ifdef LARP_GTX_TURBO
+        uint _1644 = 1042536202u; // 0.16f initial volumetric march step (smoother indoor fog)
+#else
         uint _1644 = 1036831949u;
+#endif
         uint _1647 = 0u;
         float _1649;
         float _1668;
@@ -3664,7 +3668,11 @@ void comp_main()
                 _1643 = _1642;
                 _7798 = _1669;
             }
+#ifdef LARP_GTX_TURBO
+            _1646 = asuint(max(0.16f, asfloat(_7798) * 1.25f));
+#else
             _1646 = asuint(max(0.100000001490116119384765625f, asfloat(_7798)));
+#endif
             if (_576)
             {
                 float _7825 = asfloat(march_k[243]);
@@ -3706,7 +3714,11 @@ void comp_main()
             _1599 = _1598 + 1u;
             float _7912 = asfloat(_1635);
             _1611 = (_7271 > _1249) ? _1610 : asuint((((_1610 | _7299) & 2147483647u) == 0u) ? asfloat(_1610 & _7299) : max(asfloat(_1610), _7298));
+#ifdef LARP_GTX_TURBO
+            bool _7921 = (_7271 > _1191) ? false : (((0.0f < _7912) || (0.0f > _7912)) ? false : (!(int(_1599) > int(64u))));
+#else
             bool _7921 = (_7271 > _1191) ? false : (((0.0f < _7912) || (0.0f > _7912)) ? false : (!(int(_1599) > int(9999u))));
+#endif
             if ((_1311 >= _7483) ? ((_1311 >= _7530) ? ((_1311 >= _7538) ? false : _7921) : _7921) : _7921)
             {
                 _1598 = _1599;

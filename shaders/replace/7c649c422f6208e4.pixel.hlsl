@@ -254,6 +254,22 @@ float4 main(PSInput inp) : SV_Target0
         uint cb520Base;
         ByteAddressBuffer cb520 = open_cbv(tabB, 1312u, cb520Base);
         float2 jitterScale = asfloat(cb520.Load2(min(cb520Base + 64u, RAW_MAX_OFFSET)));
+#ifdef LARP_GTX_MISS
+        // v5.3: Eliminate temporal bloom jitter flicker while keeping full physical HDR range!
+        // IMPORTANT: `color` and `bloomRaw * expScale` are in UNEXPOSED physical luminance units
+        // (thousands+ in daylight) BEFORE `* inp.tc0.z`. Clamping them to 64.0f / 32.0f here
+        // crushes the entire 3D world (including sky) to a flat dark wall RGB(21,17,15).
+        float2 bloomUV = uv;
+        Texture2D<float4> bloomTex = ResourceDescriptorHeap[view_slot(tabB, 1248u)];
+        float3 bloomRGB = bloomTex.Sample(s2, bloomUV).rgb;
+        float3 safeBloom = select(isfinite(bloomRGB), max(bloomRGB, 0.0f.xxx), 0.0f.xxx);
+        float3 safeColor = select(isfinite(color), max(color, 0.0f.xxx), 0.0f.xxx);
+        float  safeExpScale = isfinite(expScale) ? max(expScale, 0.0f) : 0.0f;
+        float  safeLocalExp = isfinite(localExp) ? max(localExp, 0.0f) : 1.0f;
+        float  safeOutExp   = isfinite(inp.tc0.z) ? max(inp.tc0.z, 0.0f) : 0.0f;
+        color = mad(r040.x, safeExpScale * safeBloom, safeLocalExp * safeColor);
+        color = max(color * safeOutExp, 0.0f);
+#else
         float noiseB = mad(noiseTex.Load(int4(iy, ix, noiseLayer, 0)).x, 2.0f, -1.0f);
         float2 bloomUV = mad(jitterScale * r040.y, float2(noiseA, noiseB), uv);
 
@@ -262,6 +278,7 @@ float4 main(PSInput inp) : SV_Target0
 
         color = mad(r040.x, expScale * bloomRGB, localExp * color);
         color = max(color * inp.tc0.z, 0.0f);
+#endif
 
         // Optional pivot power curve (r520.y != 0).
         [branch]

@@ -100,8 +100,7 @@ fn arena_limit_for(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>)
 fn current_arena_limit() -> usize {
     let tight = crate::cardmem::tight_budget();
     let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
-    let limit = arena_limit_for(tight, figures);
-    if crate::cardmem::five_gb_budget() { limit.min(2) } else { limit }
+    arena_limit_for(tight, figures)
 }
 
 fn output_buffer(

@@ -255,7 +255,7 @@ $hasGit = Test-Path -LiteralPath (Join-Path $repo '.git')
 $commit = if ($hasGit) { (& git -C $repo rev-parse HEAD 2>$null | Out-String).Trim() } else { '' }
 if ($commit -notmatch '^[0-9a-f]{40}$') {
     if ($AllowDirty) {
-        $commit = '0810000000000000000000000000000000000000'
+        $commit = '0900000000000000000000000000000000000000'
     } else {
         throw 'Could not read the checkout commit.'
     }

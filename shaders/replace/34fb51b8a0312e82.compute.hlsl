@@ -120,9 +120,29 @@ float2 encode_oct_unorm(float3 n)
     return oct * 0.5f + 0.5f;
 }
 
+float3 gtx_sanitize_hdr(float3 v, float maxVal)
+{
+    float3 clean = select(isnan(v) | isinf(v), 0.0f.xxx, v);
+    return clamp(clean, 0.0f.xxx, maxVal.xxx);
+}
+
+float3 gtx_soft_firefly(float3 v, float knee, float hardMax)
+{
+    float3 clean = gtx_sanitize_hdr(v, hardMax);
+    float peak = max(clean.x, max(clean.y, clean.z));
+    if (peak <= knee)
+        return clean;
+    float scaled = knee + (peak - knee) / (1.0f + (peak - knee) / max(knee, 1e-4f));
+    return clean * (scaled / max(peak, 1e-6f));
+}
+
 uint pack_rgb9e5(float3 rgb)
 {
+#ifdef LARP_GTX_MISS
+    float3 c = gtx_sanitize_hdr(rgb, 65408.0f);
+#else
     float3 c = min(max(rgb, 0.0f), 65408.0f);
+#endif
     float maxC = max(1.52587891e-05f, max(c.x, max(c.y, c.z)));
     uint e = (asuint(maxC) + 125845504u) & 2139095040u;
     float bias = asfloat(e);
@@ -134,12 +154,23 @@ uint pack_rgb9e5(float3 rgb)
 
 float3 tonemap_fwd(float3 c, float s)
 {
+#ifdef LARP_GTX_MISS
+    float3 sc = gtx_soft_firefly(c, 4.0f, 32.0f);
+    return sc / max(mad(s, dot(sc, LUMA_WEIGHTS), 1.0f), 1.0f);
+#else
     return c / mad(s, dot(c, LUMA_WEIGHTS), 1.0f);
+#endif
 }
 
 float3 tonemap_inv(float3 c, float s)
 {
+#ifdef LARP_GTX_MISS
+    float3 sc = gtx_sanitize_hdr(c, 8.0f);
+    float denom = max(mad(-dot(sc, LUMA_WEIGHTS), s, 1.0f), 0.125f);
+    return gtx_soft_firefly(sc / denom, 4.0f, 16.0f);
+#else
     return c / mad(-dot(c, LUMA_WEIGHTS), s, 1.0f);
+#endif
 }
 
 float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
@@ -221,7 +252,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float3 normRGB   = gbufNormTex.Load(int3(pix, 0)).xyz;
     uint   roughWord = asuint(gbufRoughTex.Load(int3(pix, 0)).x);
     uint   matFlags  = asuint(gbufMatTex.Load(int3(pix, 0)).y);
+#ifdef LARP_GTX_MISS
+    float3 curDiff   = gtx_soft_firefly(curDiffTex.Load(int3(pix, 0)).xyz * expCur.x, 6.0f, 32.0f);
+#else
     float3 curDiff   = curDiffTex.Load(int3(pix, 0)).xyz * expCur.x;
+#endif
     float2 mv        = mvTex.SampleLevel(s0, uv, 0.0f).xy;
 
     float4 cam8    = asfloat(camBuf.Load4(camBias + 8u));
@@ -475,8 +510,16 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 mad(pr0.x, prevNdc.x, mad(pr0.y, prevNdc.y, pr0.z)),
                 mad(pr1.x, prevNdc.x, mad(pr1.y, prevNdc.y, pr1.z)),
                 mad(pr2.x, prevNdc.x, mad(pr2.y, prevNdc.y, pr2.z)));
+#ifdef LARP_GTX_MISS
+            float3 prVec = prevRay * negMaxPrevDepth;
+            float prLen2 = dot(prVec, prVec);
+            float curLen2 = dot(pos, pos);
+            float3 prevDir = (prLen2 > 1e-8f) ? (prVec * rsqrt(prLen2)) : float3(0.0f, 0.0f, 1.0f);
+            float3 curDir  = (curLen2 > 1e-8f) ? (pos * rsqrt(curLen2)) : float3(0.0f, 0.0f, 1.0f);
+#else
             float3 prevDir = normalize(prevRay * negMaxPrevDepth);
             float3 curDir  = normalize(pos);
+#endif
             viewAlign = saturate((-dot(curDir, prevDir) - 0.995000005f) * 200.000198f);
         }
     }
@@ -484,7 +527,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
     // 7. Specular GI temporal accumulation.
     if (hasSpec)
     {
+#ifdef LARP_GTX_MISS
+        float3 curSpec = gtx_soft_firefly(curSpecTex.Load(int3(pix, 0)).xyz * expCur.x, 3.0f, 12.0f);
+#else
         float3 curSpec = curSpecTex.Load(int3(pix, 0)).xyz * expCur.x;
+#endif
         float3 tmSpec  = tonemap_fwd(curSpec, tonemapScale);
 
         if (blendFactor > 0.0f)
@@ -492,12 +539,20 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float4 gSpecR = prevSpecTex.GatherRed(s1, gatherUV);
             float4 gSpecG = prevSpecTex.GatherGreen(s1, gatherUV);
             float4 gSpecB = prevSpecTex.GatherBlue(s1, gatherUV);
+#ifdef LARP_GTX_MISS
+            float3 prevSpec = gtx_soft_firefly(weighted_gather_rgb(reprojW, gSpecR, gSpecG, gSpecB) * prevExp, 3.0f, 12.0f);
+#else
             float3 prevSpec = weighted_gather_rgb(reprojW, gSpecR, gSpecG, gSpecB) * prevExp;
+#endif
             float3 tmPrevSpec = tonemap_fwd(prevSpec, tonemapScale);
             tmSpec = lerp(tmSpec, tmPrevSpec, (blendFactor * specHistFactor) * viewAlign);
         }
 
+#ifdef LARP_GTX_MISS
+        float3 specFinal = gtx_sanitize_hdr(tonemap_inv(tmSpec, tonemapScale) * expCur.y, 65408.0f);
+#else
         float3 specFinal = tonemap_inv(tmSpec, tonemapScale) * expCur.y;
+#endif
 
         if (packSpecFlag != 0u)
         {
@@ -518,7 +573,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float3 transFinal = 0.0f;
     if (hasTrans)
     {
+#ifdef LARP_GTX_MISS
+        float3 transVal = gtx_soft_firefly(curTransTex.Load(int3(pix, 0)).xyz * expCur.x, 3.0f, 12.0f);
+#else
         float3 transVal = curTransTex.Load(int3(pix, 0)).xyz * expCur.x;
+#endif
 
         if (blendFactor > 0.0f)
         {
@@ -540,7 +599,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
             }
         }
 
+#ifdef LARP_GTX_MISS
+        transFinal = gtx_sanitize_hdr(transVal * expCur.y, 65408.0f);
+#else
         transFinal = transVal * expCur.y;
+#endif
     }
 
     if (packSpecFlag != 0u)

@@ -435,7 +435,9 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         isType2  = (gbufType == 2u);
         uint aux16 = ((uint)(255.0f * gbAux.z)) | (((uint)(255.0f * gbAux.w)) << 8u);
 
-        float3 baseAlb = (gbSpec.xyz * gbSpec.xyz) * (2.0f - gbSpec.xyz);
+        // The title squares first: x^2 * (2 - x^2), not x^2 * (2 - x).
+        float3 specSq  = gbSpec.xyz * gbSpec.xyz;
+        float3 baseAlb = specSq * (2.0f - specSq);
         float  rough0  = 1.0f - gbNorm.x;
         float3 N       = decode_oct24(gbNorm.yzw);
         Nwet           = decode_oct24(gb1.xyz);
@@ -831,8 +833,14 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         }
 
         // Stochastic lobe selection (L2987 + L3030 + L3047; also yields L4428 hasSecLobe).
+#ifdef LARP_GTX_MISS
+        // v5.0 (0.9.0 port): Freeze temporal lobe-selection dither on non-RT GTX GPUs
+        // so wet roads, car clearcoat, and glass highlights do not sparkle every frame.
+        float ignLobe = 0.5f;
+#else
         uint frame1520 = envBuf.Load(envBias + 1520u);
         float ignLobe = eval_ign(float2(pix), (float)((frame1520 + 18u) & 63u));
+#endif
 
         bool wetPick = hasWet & ((ignLobe < saturate(5.0f * wetEff)) | hasBit10);
         int  lobeSec = select(wetPick, select(isType2, 3, 0), -1);
@@ -874,7 +882,13 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     float3 specN = select(lobe0 == 2u, Ncoat, select(lobe0 == 3u, Nwet, Nbase));
     float  specR = select(lobe0 == 1u, rSss, select(lobe0 == 2u, rCoat, select(lobe0 == 3u, rWet, rMainOrCar)));
 
+#ifdef LARP_GTX_MISS
+    // v5.0 (0.9.0 port): Soft specular roughness floor prevents 1-pixel razor-sharp aliasing
+    // sparks on car roofs, door seams, and wet metal while keeping clearcoat sheen intact.
+    float specRough0 = max(saturate(roughBias + specR), 0.14f);
+#else
     float specRough0 = saturate(roughBias + specR);
+#endif
     float specRoughAdj = select((lobe0 == 3u) & (wetRaw_out < 0.5f),
         saturate(0.909090877f * (specRough0 + 0.100000001f)),
         specRough0);
